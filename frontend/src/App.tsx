@@ -18,6 +18,7 @@ import Sites from './pages/Sites';
 import Tenants from './pages/Tenants';
 import DeviceList from './pages/DeviceList';
 import DeviceDetail from './pages/DeviceDetail';
+import SubDeviceDetail from './pages/SubDeviceDetail';
 import AlarmCenter from './pages/AlarmCenter';
 import AlarmNotify from './pages/AlarmNotify';
 import Login from './pages/Login';
@@ -286,6 +287,7 @@ const AppLayout: React.FC = () => {
             <Route path="/sites" element={<Sites />} />
             <Route path="/devices" element={<DeviceList />} />
             <Route path="/devices/:id" element={<DeviceDetail />} />
+            <Route path="/devices/:id/sub/:devId" element={<SubDeviceDetail />} />
             <Route path="/alarms" element={<AlarmCenter />} />
             {/* 与后端 /api/notify 的访问控制对齐：无权限账号直达该路径回首页 */}
             <Route
