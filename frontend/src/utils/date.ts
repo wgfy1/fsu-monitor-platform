@@ -68,6 +68,23 @@ export function getTimeRange(range: '1h' | '6h' | '24h' | '7d'): [number, number
   return [start.valueOf(), now.valueOf()];
 }
 
+/**
+ * 自定义历史查询区间 → 毫秒时间戳
+ *
+ * 开始时间取整秒起点、结束时间取整秒末尾；开始晚于结束或非法输入返回 null。
+ * 调用方应保持使用现有 fsu-history 的 start/end 参数，不引入新的查询体系。
+ */
+export function toQueryWindow(
+  start: dayjs.Dayjs,
+  end: dayjs.Dayjs
+): { start: number; end: number } | null {
+  if (!start || !end || !start.isValid() || !end.isValid()) return null;
+  const s = start.startOf('second').valueOf();
+  const e = end.endOf('second').valueOf();
+  if (!Number.isFinite(s) || !Number.isFinite(e) || s > e) return null;
+  return { start: s, end: e };
+}
+
 /** 历史曲线可选时间范围（1 小时 / 6 小时档位已下线） */
 export type ChartRange = '24h' | '7d' | '30d';
 
@@ -77,6 +94,20 @@ export const CHART_RANGE_MS: Record<ChartRange, number> = {
   '7d': 7 * 24 * 60 * 60 * 1000,
   '30d': 30 * 24 * 60 * 60 * 1000,
 };
+
+/**
+ * 解析历史查询窗口：
+ *   - 已应用自定义时间 → 直接使用 start/end；
+ *   - 否则按 24h/7d/30d 快捷档位计算。
+ */
+export function resolveHistoryWindow(
+  range: ChartRange,
+  customWin: { start: number; end: number } | null,
+  now: number
+): { start: number; end: number } {
+  if (customWin) return customWin;
+  return { start: now - CHART_RANGE_MS[range], end: now };
+}
 
 /**
  * 生成图表 X 轴的**参考刻度**（与数据点完全解耦）

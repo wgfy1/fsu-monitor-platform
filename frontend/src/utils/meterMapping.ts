@@ -111,17 +111,90 @@ export const DC_ALARM_METERS: Record<string, string> = {
 /** ==================== 整流模块 meterId ==================== */
 
 /** 整流模块测量量（devId 未明确，取值时在所有子设备中搜索）
- *  一台 FSU 有 3 个整流模块：电流组 13060001001/2/3、温度组 13060005001/2/3 */
+ *  一台 FSU 有 3 个整流模块：电流组 13060001001/2/3、温度组 13060005001/2/3
+ *  以下 6 个为已经确认的固定业务测点，实时与历史筛选都必须始终包含。
+ *
+ *  注意：旧点位 12060029001「均/浮充状态」是状态量，不是电压设定值，
+ *  已从本表移除，不再参与实时/历史测点（见 AC_DEPRECATED_METER_IDS）。 */
 export const MODULE_METERS: Record<string, string> = {
   '13060025001': '模块输出电压',
-  '13060001001': '模块1电流',
-  '13060001002': '模块2电流',
-  '13060001003': '模块3电流',
-  '13060005001': '模块1温度',
-  '13060005002': '模块2温度',
-  '13060005003': '模块3温度',
-  '12060029001': '均/浮充状态',
+  '13060001001': '整流模块电流001',
+  '13060001002': '整流模块电流002',
+  '13060001003': '整流模块电流003',
+  '13060005001': '整流模块温度001',
+  '13060005002': '整流模块温度002',
+  '13060005003': '整流模块温度003',
 };
+
+/** ==================== 交流屏电压设定值 meterId ====================
+ *
+ * 厂家字典确认（交流屏子设备 devId=1064001）：
+ *   13060059001 = 浮充电压设定值（V）
+ *   13060061001 = 均充电压设定值（V）
+ *
+ * 这两个是交流屏固定业务测点：实时与历史筛选始终包含；
+ * 设备没有上报对应值时显示 "-"，**不得**用旧状态点 12060029001 替代，
+ * 也不得把状态值换算成电压。
+ */
+export const AC_SETPOINT_METERS: Record<string, string> = {
+  '13060059001': '浮充电压设定值',
+  '13060061001': '均充电压设定值',
+};
+
+/** 交流屏固定业务测点（两个电压设定值） */
+export const FIXED_AC_METER_ORDER: string[] = Object.keys(AC_SETPOINT_METERS);
+export const FIXED_AC_METER_IDS = new Set<string>(FIXED_AC_METER_ORDER);
+
+/**
+ * 已废弃的交流屏状态点位：12060029001「均/浮充状态」
+ *
+ * 厂家已改用 13060059001 / 13060061001 两个电压设定值；
+ * 旧点位既不显示为浮充/均充电压，也不再进入交流屏实时/历史测点列表。
+ * 仅对交流屏过滤，不影响其它子设备的点位。
+ */
+export const AC_DEPRECATED_METER_IDS = new Set<string>(['12060029001']);
+
+/**
+ * 六个固定整流模块业务测点（电流/温度各三路）
+ * 由 MODULE_METERS 派生，避免再维护一份 meterId 清单。
+ */
+export const FIXED_MODULE_METER_ORDER: string[] = Object.keys(MODULE_METERS).filter(
+  (id) => id.startsWith('13060001') || id.startsWith('13060005')
+);
+export const FIXED_MODULE_METER_IDS = new Set<string>(FIXED_MODULE_METER_ORDER);
+
+/**
+ * 交流屏测点展示顺序：
+ * 交流输入 → 浮充/均充电压设定值 → 模块输出电压 → 电流001/002/003 →
+ * 温度001/002/003 → 其它字典点
+ */
+export const AC_LEGACY_METER_ORDER: string[] = [
+  ...Object.keys(AC_METERS),
+  ...Object.keys(AC_SETPOINT_METERS),
+  ...Object.keys(MODULE_METERS),
+];
+
+/**
+ * 按交流屏旧版顺序排列测点；不在旧版清单中的其它字典测点保持原相对顺序，
+ * 追加在旧版测点之后。非交流屏不应调用本函数。
+ */
+export function orderAcLegacyMeters<T extends { meterId: string }>(items: T[]): T[] {
+  const byId = new Map(items.map((m) => [m.meterId, m]));
+  const out: T[] = [];
+
+  for (const id of AC_LEGACY_METER_ORDER) {
+    const m = byId.get(id);
+    if (!m) continue;
+    out.push(m);
+    byId.delete(id);
+  }
+  for (const m of items) {
+    if (!byId.has(m.meterId)) continue;
+    out.push(m);
+    byId.delete(m.meterId);
+  }
+  return out;
+}
 
 /** ==================== 环境监测（数字温湿度子设备） ==================== */
 
