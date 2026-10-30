@@ -71,13 +71,24 @@ body,
   height: 100%;
 }
 
+/* ---------- 主内容区：灰色背景上的外围留白（全站唯一来源）----------
+ * 白卡与 Header / 侧栏之间那圈灰边只由这里决定，各页面不要再自带外边距。
+ * 24px → 16px：灰色留白收紧，白卡可用区域变大；16px 仍保留清晰的视觉分隔。
+ * 放在全局类而不是 App.tsx 的内联 style 里，窄屏才能力媒体查询继续收窄
+ * （内联样式无法被媒体查询覆盖）。灰色背景色保持不变。 */
+.app-content {
+  background: #f0f2f5;
+  padding: 16px;
+}
+
 /* ---------- 页面容器：统一顶部工具栏与内容间距 ---------- */
 .page-container {
   display: flex;
   flex-direction: column;
   gap: var(--gap-md);
-  /* 内容区最大宽度，超宽屏不拉伸变形 */
-  max-width: 1600px;
+  /* 内容区最大宽度：超宽屏不无限拉伸，但 1920 及以下分辨率可占满可用宽度。
+   * 原 1600px 会让 1920 屏两侧各空出约 36px 灰色，与"扩大白卡"的目标相悖。 */
+  max-width: 1920px;
   margin: 0 auto;
   width: 100%;
   /* 高度链的一环：撑满 Content 的可用高度（见文件末尾"主内容工作区"说明） */
@@ -516,6 +527,10 @@ body,
   /* 工具栏独立卡：横向内边距跟随内容卡一起收窄 */
   .page-container .page-container__toolbar > .ant-card-body {
     padding: 12px 16px;
+  }
+  /* 灰色外围留白再收一档：小屏上每像素都更值钱，仍保留 12px 分隔 */
+  .app-content {
+    padding: 12px;
   }
 }
 

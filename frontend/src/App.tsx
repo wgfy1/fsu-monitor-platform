@@ -281,7 +281,10 @@ const AppLayout: React.FC = () => {
             </Dropdown>
           </div>
         </Header>
-        <Content style={{ background: '#f0f2f5', padding: 24 }}>
+        {/* 内容区留白统一由 .app-content 控制（global.css）：
+            用类而不是内联 style，窄屏时才能力媒体查询收窄，
+            且全站只有这一处来源，改一处即全局生效。 */}
+        <Content className="app-content">
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/sites" element={<Sites />} />
