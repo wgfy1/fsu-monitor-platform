@@ -697,6 +697,167 @@ body,
   padding: 5px 0;
 }
 
+/* ---------- 首页 · 设备状态环形图（DeviceStatusDonut） ----------
+ * 左环右数字，两者垂直居中；卡片高度由外层三卡等分决定，
+ * 圆环边长用容器查询单位（cqh / cqw）同时参考宽高，不写死像素，
+ * 窗口变窄或变矮时整体等比收缩，始终保持正圆且不溢出。
+ * 颜色不在这里写死：在线/离线色由组件按 --state-online-fg / --state-error-fg
+ * 的同值传给 Recharts（SVG 属性无法读 CSS 变量），本文件只管排版。 */
+.device-donut {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  /* 占满卡片可用高度，但设下限避免极矮窗口把图压没 */
+  flex: 1 1 auto;
+  min-height: 0;
+  /* 尺寸容器：让圆环能用 cqw / cqh 同时参考本区域的**宽和高**。
+   * 只有这样才能既在窄栏里缩小、又在矮卡片里缩小，并始终保持正圆
+   * （纯百分比只能各自参考一个维度，aspect-ratio 又不会反向收缩高度）。 */
+  container-type: size;
+  /* 圆环尺寸由 cqh 算出、可能比内容盒高出零点几像素（取整误差），
+   * 这里裁掉溢出，避免卡片出现 1~5px 的纵向滚动条 */
+  overflow: hidden;
+}
+
+/* 环形图区域：正方形，边长同时参考容器**宽和高**取较小值
+ *   cqh：卡片可用高度的 92%（矮屏时整体缩小，不顶破卡片）
+ *   cqw：容器宽度的 45%（右栏变窄时给右侧数字让位）
+ *   clamp 下限 88px：极矮窗口下仍保证圆环可见
+ * 用 container query 单位而不是百分比 + aspect-ratio，是因为后者
+ * 在 height:100% 固定时不会反向收缩宽度，窄栏下会被压成椭圆。
+ * 宽高写成同一个表达式 → 任何尺寸下都严格是正圆。 */
+.device-donut__chart {
+  position: relative;
+  flex: 0 0 auto;
+  width: clamp(88px, min(92cqh, 45cqw, 180px), 180px);
+  height: clamp(88px, min(92cqh, 45cqw, 180px), 180px);
+  margin: 0 auto 0 0;
+}
+
+/* 圆心文字：绝对定位压在圆环内部，不参与图表布局 */
+.device-donut__center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  /* 不拦截鼠标：否则圆心区域会挡住扇区悬停 */
+  pointer-events: none;
+}
+
+.device-donut__center-value {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--text-title);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-donut__center-label {
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 右侧数据：在线 / 离线 / 在线率 三行，数字右对齐成一条竖线 */
+.device-donut__legend {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+
+.device-donut__legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-muted);
+}
+
+/* 圆点标记：在线/离线行由组件内联上色；在线率行留空占位，保证文字对齐 */
+.device-donut__legend-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.device-donut__legend-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.device-donut__legend-value {
+  margin-left: auto;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-title);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 在线率与上面两项之间用细分隔线分开：它是比率，不是台数 */
+.device-donut__legend-item--rate {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.device-donut__legend-value--rate {
+  font-size: 16px;
+  color: var(--text-title);
+}
+
+/* 悬停提示：与 antd 默认 tooltip 的观感一致（白底、圆角、轻阴影） */
+.device-donut__tip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  line-height: 20px;
+  background: #fff;
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  white-space: nowrap;
+}
+
+.device-donut__tip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.device-donut__tip-name {
+  color: var(--text-body);
+}
+
+.device-donut__tip-value {
+  font-weight: 600;
+}
+
+.device-donut__tip-pct {
+  color: var(--text-muted);
+}
+
+/* 空状态（设备总数为 0）：不画环，只显示提示，高度与有数据时一致不跳动 */
+.device-donut--empty {
+  justify-content: center;
+  min-height: 120px;
+}
+
 /* ---------- 告警推送页：紧凑配置区 + 记录区内部滚动 ----------
  * 页面结构（.alarm-notify-page 占满内容视口）：
  *   ├─ 推送配置卡  flex-shrink: 0 —— 只占必要高度，配置越紧凑记录区越高

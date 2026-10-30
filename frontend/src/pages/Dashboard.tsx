@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Row, Col, Card } from 'antd';
 import { deviceApi, siteApi, alarmApi } from '../services/api';
-import { Site } from '../types';
+import { Device, Site } from '../types';
 import PageContainer from '../components/PageContainer';
 import SiteMap from '../components/SiteMap';
+import DeviceStatusDonut from '../components/DeviceStatusDonut';
+import { computeDeviceStatusStats } from '../utils/deviceStats';
 
 /**
  * 首页 · 基站总览
@@ -33,9 +35,9 @@ const StatRow: React.FC<{
 const Dashboard: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [sites, setSites] = useState<Site[]>([]);
-  const [totalDevices, setTotalDevices] = useState(0);
-  const [onlineCount, setOnlineCount] = useState(0);
-  const [offlineCount, setOfflineCount] = useState(0);
+  // 设备列表原样保存，在线/离线统计由 utils/deviceStats 统一计算
+  // （口径与原先的 filter(status === 'online') 完全一致，不在这里重复实现）
+  const [devices, setDevices] = useState<Device[]>([]);
   // byLevel = 未解决告警按**厂家原始 alarmLevel**（1~5）的分布，FSU 告警的唯一定级口径
   const [alarmStats, setAlarmStats] = useState<{
     unresolved: number; byLevel: Record<string, number>; withoutLevel: number;
@@ -51,10 +53,7 @@ const Dashboard: React.FC = () => {
       ]);
 
       if (devRes.data) {
-        const devices: any[] = devRes.data;
-        setTotalDevices(devices.length);
-        setOnlineCount(devices.filter((d) => d.status === 'online').length);
-        setOfflineCount(devices.filter((d) => d.status === 'offline').length);
+        setDevices(devRes.data);
       }
       if ((siteRes as any).data) setSites((siteRes as any).data);
       if ((alarmRes as any).data) {
@@ -74,6 +73,9 @@ const Dashboard: React.FC = () => {
   }, []);
 
   useEffect(() => { loadData(); }, [loadData]);
+
+  /* 设备在线 / 离线 / 在线率：由统一的统计函数计算，供环形图与数字共用同一份结果 */
+  const deviceStats = useMemo(() => computeDeviceStatusStats(devices), [devices]);
 
   /* 站点状态：按后端计算的 status 归类 */
   const siteNormal = sites.filter((s) => s.status === 'normal').length;
@@ -114,15 +116,15 @@ const Dashboard: React.FC = () => {
             <Card
               title="设备状态"
               className="dashboard-stat-card"
-              style={{ flex: 1, minHeight: 0 }}
-              styles={{ body: { padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
+              /* display: flex 是把高度传给 body 的必要一环（与左侧地图卡同一写法）：
+                 缺了它，卡片虽是 flex 项拿到了整份高度，但 body 只按内容自然增高，
+                 圆环会挤在卡片顶部、下方留一大片空白。 */
+              style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+              styles={{ body: { flex: 1, minHeight: 0, padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
               loading={loading}
             >
-              <div className="stat-list">
-                <StatRow label="设备总数" value={`${totalDevices} 台`} />
-                <StatRow label="在线" value={onlineCount} tone="online" />
-                <StatRow label="离线" value={offlineCount} tone={offlineCount > 0 ? 'error' : 'idle'} />
-              </div>
+              {/* 环形图：左环 + 右数字，统计口径见 utils/deviceStats.ts */}
+              <DeviceStatusDonut stats={deviceStats} loading={loading} />
             </Card>
 
             <Card
