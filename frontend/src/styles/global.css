@@ -615,41 +615,6 @@ body,
   font-weight: 500;
 }
 
-/* ---------- 首页：紧凑统计行 ---------- */
-.stat-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.stat-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 9px 0;
-  border-bottom: 1px solid #f5f5f5;
-  font-size: 13px;
-}
-
-.stat-row:last-child {
-  border-bottom: none;
-}
-
-.stat-row__label {
-  color: var(--text-muted);
-}
-
-.stat-row__value {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--text-title);
-  line-height: 1;
-}
-
-.stat-row__value--online { color: var(--state-online-fg); }
-.stat-row__value--alarm  { color: var(--state-alarm-fg); }
-.stat-row__value--error  { color: var(--state-error-fg); }
-.stat-row__value--idle   { color: var(--state-idle-fg); }
-
 /* ---------- 站点分布图 ---------- */
 .site-map {
   position: relative;
@@ -693,8 +658,156 @@ body,
   padding: 6px 0;
 }
 
-.dashboard-stat-card .stat-row {
-  padding: 5px 0;
+/* ---------- 首页 · 告警统计（AlarmStatsPanel） ----------
+ * 上下两层：上层未解决总数（视觉重点），下层级别 1~5 分布。
+ * 三张统计卡共用同一套垂直居中 + flex 高度链（见 Dashboard.tsx 的 Card style），
+ * 这里只负责卡片内部的排版，不写死高度：内容随卡片高度居中，
+ * 矮屏时下层统计项按 flex 等比收缩，不会顶出卡片。 */
+/* 两张卡的卡片体作为尺寸容器：高度由外层 flex 等分给出（确定值），
+ * 内部再用 cqh 让字号/间距随卡片高度伸缩 —— 大屏更饱满，矮屏自动收缩。 */
+.dashboard-alarm-card > .ant-card-body,
+.dashboard-site-card > .ant-card-body {
+  container-type: size;
+  /* 卡片体是等高分出的固定高度容器，内容按 cqh 计算后可能有零点几像素取整误差，
+   * 会在卡片上产生 1~6px 的纵向滚动条。裁掉即可，正常内容不会超出。 */
+  overflow: hidden;
+}
+
+/* 上下两层按内容自然高度、整组垂直居中：
+ * 不用 flex-grow 把两层拉开 —— 那样会把"未解决总数"和等级行推到卡片两端，
+ * 中间留出大片空白，反而更散。 */
+.alarm-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: clamp(8px, 5cqh, 22px);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+/* 上层：图标 + 大数字 + 说明，横向一行 */
+.alarm-panel__hero {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.alarm-panel__icon {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  font-size: 15px;
+  color: var(--text-disabled);
+}
+
+/* 有未解决告警时图标点亮为告警色（仅图标着色，不铺大面积背景） */
+.alarm-panel__icon--active {
+  color: var(--state-error-fg);
+}
+
+.alarm-panel__value {
+  /* 随卡片高度伸缩：283px 体高时约 36px，126px 体高时收到 24px 下限 */
+  font-size: clamp(24px, 12cqh, 40px);
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--text-title);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 未解决 > 0 时数字用告警色，0 时保持中性灰 —— 有告警才"跳出来" */
+.alarm-panel__value--active {
+  color: var(--state-error-fg);
+}
+
+.alarm-panel__label {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 下层：级别 1~5 横向柱状图
+ * 高度占满卡片剩余空间（不设固定像素），矮屏时自动压缩，
+ * 五行等比变细，不会把数量文字挤出卡片。
+ * 这里**不能**设 min-height：卡片体高度由三卡等分决定（1280×600 时仅 126px），
+ * 固定下限会让图表连同上方总数一起顶出卡片，正是之前的溢出问题。
+ * min-height: 0 允许 flex 项收缩到内容高度以下，矮屏时正常压缩。 */
+.alarm-panel__chart {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+}
+
+/* 去掉 Recharts 的焦点描边（点击/键盘聚焦时会在柱子上出现蓝框） */
+.alarm-panel__chart .recharts-wrapper,
+.alarm-panel__chart .recharts-surface {
+  outline: none;
+}
+
+/* 等级名标签不拦截鼠标，避免遮住柱子 */
+.alarm-panel__chart .recharts-yAxis .recharts-cartesian-axis-tick-value {
+  pointer-events: none;
+}
+
+/* ---------- 首页 · 站点状态（SiteStatusPanel） ----------
+ * 正常 / 告警 / 离线 三块等宽横排，每块 = 图标 + 数量 + 名称，纵向居中。
+ * 窄栏时三块等比收窄（flex: 1 1 0 + min-width: 0），文字不换行不重叠。 */
+.site-panel {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  width: 100%;
+  /* 撑满卡片可用高度：三块随之拉高、内容在块内垂直居中，
+     与告警卡、环形卡形成一致的视觉密度 */
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.site-panel__block {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 2px;
+}
+
+.site-panel__icon {
+  display: inline-flex;
+  align-items: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.site-panel__value {
+  font-size: clamp(20px, 8cqh, 28px);
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-panel__label {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 /* ---------- 首页 · 设备状态环形图（DeviceStatusDonut） ----------

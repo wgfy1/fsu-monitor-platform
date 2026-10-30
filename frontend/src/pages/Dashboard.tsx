@@ -5,7 +5,10 @@ import { Device, Site } from '../types';
 import PageContainer from '../components/PageContainer';
 import SiteMap from '../components/SiteMap';
 import DeviceStatusDonut from '../components/DeviceStatusDonut';
+import AlarmStatsPanel from '../components/AlarmStatsPanel';
+import SiteStatusPanel from '../components/SiteStatusPanel';
 import { computeDeviceStatusStats } from '../utils/deviceStats';
+import { computeSiteStatusCounts } from '../utils/siteStats';
 
 /**
  * 首页 · 基站总览
@@ -19,18 +22,6 @@ import { computeDeviceStatusStats } from '../utils/deviceStats';
 
 /** 主体区域最小高度：低于此值时由主内容区纵向滚动，避免地图被压得过小 */
 const MAIN_MIN_HEIGHT = 420;
-
-/** 紧凑统计行（左标签右数值，数字突出） */
-const StatRow: React.FC<{
-  label: string;
-  value: React.ReactNode;
-  tone?: 'online' | 'alarm' | 'error' | 'idle';
-}> = ({ label, value, tone }) => (
-  <div className="stat-row">
-    <span className="stat-row__label">{label}</span>
-    <span className={`stat-row__value${tone ? ` stat-row__value--${tone}` : ''}`}>{value}</span>
-  </div>
-);
 
 const Dashboard: React.FC = () => {
   const [loading, setLoading] = useState(false);
@@ -77,10 +68,8 @@ const Dashboard: React.FC = () => {
   /* 设备在线 / 离线 / 在线率：由统一的统计函数计算，供环形图与数字共用同一份结果 */
   const deviceStats = useMemo(() => computeDeviceStatusStats(devices), [devices]);
 
-  /* 站点状态：按后端计算的 status 归类 */
-  const siteNormal = sites.filter((s) => s.status === 'normal').length;
-  const siteAlarm = sites.filter((s) => s.status === 'alarm').length;
-  const siteOffline = sites.filter((s) => s.status === 'offline').length;
+  /* 站点状态：按后端计算的 status 归类（口径与优化前逐字一致，见 utils/siteStats.ts） */
+  const siteStats = useMemo(() => computeSiteStatusCounts(sites), [sites]);
 
   return (
     // 不传 title：首页不再有独立的"基站总览"标题卡片，地图与统计卡片直接铺满内容区
@@ -129,42 +118,36 @@ const Dashboard: React.FC = () => {
 
             <Card
               title="告警统计"
-              className="dashboard-stat-card"
-              style={{ flex: 1, minHeight: 0 }}
-              styles={{ body: { padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
+              className="dashboard-stat-card dashboard-alarm-card"
+              /* 与设备状态卡同一套高度链：卡片自身设成 flex 列，body 才能撑满。
+                 缺 display: flex 时 body 只按内容自然增高，
+                 矮屏（如 1280×600）下内容会顶出卡片 —— 这正是此前的溢出问题。 */
+              style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+              styles={{ body: { flex: 1, minHeight: 0, padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
               loading={loading}
             >
-              <div className="stat-list">
-                {/* 级别一律用**厂家原始 alarmLevel**（协议 4.4，1~5）。
-                    平台不把 1~5 映射成"严重/警告"—— 厂家文档没有给出这个对应关系。 */}
-                <StatRow
-                  label="未解决"
-                  value={alarmStats.unresolved}
-                  tone={alarmStats.unresolved > 0 ? 'error' : 'idle'}
-                />
-                {['1', '2', '3', '4', '5'].map((lv) => (
-                  <StatRow
-                    key={lv}
-                    label={`级别 ${lv}`}
-                    value={alarmStats.byLevel[lv] ?? 0}
-                    tone={(alarmStats.byLevel[lv] ?? 0) > 0 ? 'alarm' : 'idle'}
-                  />
-                ))}
-              </div>
+              {/* 级别一律用**厂家原始 alarmLevel**（协议 4.4，1~5）。
+                  平台不把 1~5 映射成"严重/警告"—— 厂家文档没有给出这个对应关系。 */}
+              <AlarmStatsPanel
+                unresolved={alarmStats.unresolved}
+                byLevel={alarmStats.byLevel}
+              />
             </Card>
 
             <Card
               title="站点状态"
-              className="dashboard-stat-card"
-              style={{ flex: 1, minHeight: 0 }}
-              styles={{ body: { padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
+              className="dashboard-stat-card dashboard-site-card"
+              /* 同上：高度链与另两张卡一致，三张卡内容都垂直居中 */
+              style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+              styles={{ body: { flex: 1, minHeight: 0, padding: '0 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center' } }}
               loading={loading}
             >
-              <div className="stat-list">
-                <StatRow label="正常站点" value={siteNormal} tone="online" />
-                <StatRow label="告警站点" value={siteAlarm} tone={siteAlarm > 0 ? 'error' : 'idle'} />
-                <StatRow label="离线站点" value={siteOffline} tone="idle" />
-              </div>
+              {/* 计数口径与优化前逐字一致：按后端返回的 site.status 归类 */}
+              <SiteStatusPanel
+                normal={siteStats.normal}
+                alarm={siteStats.alarm}
+                offline={siteStats.offline}
+              />
             </Card>
           </div>
         </Col>
