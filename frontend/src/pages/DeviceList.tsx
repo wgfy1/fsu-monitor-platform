@@ -50,6 +50,29 @@ function matchSite(d: Device, siteFilter?: number | string): boolean {
 }
 
 /**
+ * 设备状态筛选取值
+ *  - all     ：全部状态（不过滤）
+ *  - online  ：只保留 devices.status === 'online'
+ *  - offline ：只保留 devices.status === 'offline'
+ */
+type DeviceStatusFilter = 'all' | 'online' | 'offline';
+
+/**
+ * 设备状态匹配
+ *
+ * **完全复用** devices.status 字段（后端 DeviceService 维护，心跳更新），
+ * 不在这里重新计算在线/离线，也不修改任何判定阈值。
+ *
+ * 该字段是封闭两值域：'online' | 'offline'（见 types/index.ts 的 Device.status），
+ * 因此不存在"unknown 被误判为离线"的情况。
+ * 若将来出现取值域外的脏数据，只有明确等于 'offline' 才会被归入离线筛选。
+ */
+function matchDeviceStatus(d: Device, statusFilter: DeviceStatusFilter): boolean {
+  if (statusFilter === 'all') return true;
+  return d.status === statusFilter;
+}
+
+/**
  * 设备列表页面
  * 支持平台手动添加设备，也接受厂家 FSU 网关推送创建
  */
@@ -72,6 +95,9 @@ const DeviceList: React.FC = () => {
   // 两者都默认不选中，控件显示各自占位文字。
   const [filterTenant, setFilterTenant] = useState<string | undefined>(undefined);
   const [filterSite, setFilterSite] = useState<number | string | undefined>(undefined);
+  // 设备状态筛选：直接复用 devices.status 字段（online / offline），
+  // 不重新定义在线判断规则，也不把任何其他状态并入离线。
+  const [filterStatus, setFilterStatus] = useState<DeviceStatusFilter>('all');
   // 本租户站点（下拉选项；后端 /api/sites 已按登录租户强制隔离）
   const [sites, setSites] = useState<Site[]>([]);
   // 全部正式租户（一个租户可拥有多个设备，因此**不排除**已绑定账号的租户）
@@ -231,12 +257,12 @@ const DeviceList: React.FC = () => {
 
   useEffect(() => { loadDevices(); }, []);
 
-  // 关键词 / 归属筛选变化后回到第 1 页：
+  // 关键词 / 归属 / 状态筛选变化后回到第 1 页：
   // 筛选是在已加载列表上做的客户端过滤，结果集可能比当前页码还短，
   // 停留在旧页码会渲染出空白页（分页是受控的，不会自动回退）。
   useEffect(() => {
     setPagination((prev) => (prev.current === 1 ? prev : { ...prev, current: 1 }));
-  }, [searchText, filterTenant, filterSite]);
+  }, [searchText, filterTenant, filterSite, filterStatus]);
 
   const handleDelete = (deviceId: string) => {
     Modal.confirm({
@@ -328,15 +354,19 @@ const DeviceList: React.FC = () => {
   };
 
   /**
-   * 关键词 + 归属筛选（两个角色用**不同字段**，互斥生效）：
-   *  - 平台管理员：关键词 AND tenant_id
-   *  - 普通租户  ：关键词 AND site_id
+   * 关键词 + 归属 + 状态筛选（三个条件 AND 组合，互不覆盖）：
+   *  - 平台管理员：关键词 AND tenant_id AND status
+   *  - 普通租户  ：关键词 AND site_id   AND status
+   *
+   * 状态条件放在最后且与前两个条件同级（都是 &&），
+   * 因此"设备名称 + 在线"这类组合是同时生效，不会互相覆盖。
    */
   const applyFilters = (list: Device[]): Device[] =>
     list.filter(
       (d) =>
         matchKeyword(d, searchText) &&
-        (isPlatformOperator ? matchTenant(d, filterTenant) : matchSite(d, filterSite))
+        (isPlatformOperator ? matchTenant(d, filterTenant) : matchSite(d, filterSite)) &&
+        matchDeviceStatus(d, filterStatus)
     );
 
   const filteredDevices = applyFilters(devices);
@@ -524,6 +554,20 @@ const DeviceList: React.FC = () => {
             onChange={e => setSearchText(e.target.value)}
             style={{ width: 240 }}
             allowClear
+          />
+          {/* 设备状态：直接按 devices.status 过滤（online / offline）。
+              不提供"未知"选项 —— 该字段是封闭两值域，没有未知态。 */}
+          <Select
+            placeholder="设备状态"
+            style={{ width: 130 }}
+            value={filterStatus}
+            onChange={(v) => setFilterStatus(v ?? 'all')}
+            allowClear
+            options={[
+              { value: 'all', label: '全部状态' },
+              { value: 'online', label: '在线' },
+              { value: 'offline', label: '离线' }
+            ]}
           />
           {/* 归属筛选按角色使用**不同字段**（不是"隐藏筛选框"）：
               - 平台管理员 → 归属租户：选项文本用租户名称（tenants.name），
