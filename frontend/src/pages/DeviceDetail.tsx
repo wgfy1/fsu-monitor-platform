@@ -15,6 +15,7 @@ import {
   SubDeviceCommStatusEntry, NtpConfig,
 } from '../types';
 import { deviceApi } from '../services/api';
+import { openCommStatusStream } from '../services/commStatusStream';
 import { formatTimestamp } from '../utils/date';
 import { NoData, PillTag } from '../utils/format';
 import DeviceStatusTag from '../components/DeviceStatusTag';
@@ -64,6 +65,9 @@ const DeviceDetail: React.FC = () => {
 
   const idRef = useRef(id);
   useEffect(() => { idRef.current = id; }, [id]);
+
+  // 推送序号：HTTP 查询若在推送之后才返回，丢弃其旧快照，避免覆盖较新的状态
+  const statusSeqRef = useRef(0);
 
   // ===== 编辑设备名称 =====
   const [editOpen, setEditOpen] = useState(false);
@@ -124,9 +128,11 @@ const DeviceDetail: React.FC = () => {
   /** 读取子设备通信状态（心跳三态；失败静默保持原值） */
   const loadCommStatus = useCallback(async () => {
     if (!id) return;
+    const seq = statusSeqRef.current;
     try {
       const res = await deviceApi.subDeviceCommStatus(id);
-      if (idRef.current !== id) return;
+      // 请求期间收到了 SSE 推送：推送更新，丢弃本次 HTTP 查询结果
+      if (idRef.current !== id || statusSeqRef.current !== seq) return;
       const next = res.data?.subDevices ?? [];
       // 空列表可能是瞬态（字典/心跳尚未就绪）：保持上一份有效清单，避免列表闪烁/名称丢失
       if (next.length > 0) setCommEntries(next);
@@ -161,12 +167,43 @@ const DeviceDetail: React.FC = () => {
     setLoading(false);
   }, [loadDevice, loadCommStatus, loadAlarms]);
 
-  // 厂家心跳是周期上报：用轻量轮询让子设备通信状态跟随最新上报更新。
-  // 只请求状态接口，不触碰告警/推送链路；卸载时清理定时器。
+  // 子设备通信状态实时推送（SSE）：后端仅在状态真正变化时推送，不再固定 30 秒轮询
   useEffect(() => {
     if (!id) return;
-    const timer = setInterval(loadCommStatus, 30000);
-    return () => clearInterval(timer);
+
+    const handle = openCommStatusStream({
+      deviceId: id,
+      onStatus: (payload) => {
+        // 只处理当前正在查看的网关（推送客户端已过滤，这里再做一层防御）
+        if (payload.deviceId !== id || idRef.current !== id) return;
+        const next = payload.subDevices ?? [];
+        // 空列表可能是瞬态（字典/心跳尚未就绪）：保持上一份有效清单，避免列表闪烁
+        if (next.length > 0) {
+          statusSeqRef.current += 1;
+          setCommEntries(next);
+        }
+      },
+      // 断线重连成功后补拉一次完整状态，兜底断线期间可能错过的事件
+      onReconnect: () => {
+        if (idRef.current !== id) return;
+        void loadCommStatus();
+      },
+    });
+
+    // 页面从后台恢复到前台：补拉一次；若连接已断则立即重连
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (idRef.current !== id) return;
+      void loadCommStatus();
+      handle.reconnectNow();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      // 离开页面 / 切换网关：中止连接、退订，避免残留监听
+      handle.close();
+    };
   }, [id, loadCommStatus]);
 
   // 设备 ID 变化：清空旧设备状态，避免短暂展示上一台网关的数据
@@ -420,8 +457,20 @@ const DeviceDetail: React.FC = () => {
   const resolvedCount = alarmOverview?.resolved ?? 0;
   const totalAlarmCount = alarmOverview?.total ?? unresolvedAlarms.length;
 
+  /* 概览条用的子设备计数：直接对**已经构建好的** subDeviceRows 做统计，
+   * 不新增接口、不改变任何状态判定 —— 通信状态仍来自心跳三态，
+   * 未知状态单独计数，不并入在线或离线。 */
+  const subDeviceTotal = subDeviceRows.length;
+  const subDeviceOnline = subDeviceRows.filter((d) => d.status === 'online').length;
+  const subDeviceOffline = subDeviceRows.filter((d) => d.status === 'offline').length;
+  const subDeviceUnknown = subDeviceTotal - subDeviceOnline - subDeviceOffline;
+
   return (
     <>
+      {/* device-detail 作用域：本页专属样式（概览条 / 42px 行高 / 档案折叠）
+          全部挂在这个类下，不污染其他页面。PageContainer 不提供自定义类名，
+          因此用它包一层（只加一个 class，不改变任何布局或业务行为）。 */}
+      <div className="device-detail">
       <PageContainer
         title="设备详情"
         description={device.name ? `${device.name}（${device.id}）` : `设备ID：${device.id}`}
@@ -433,85 +482,74 @@ const DeviceDetail: React.FC = () => {
         }
         card={false}
       >
-        {/* ====== 1. 网关基本信息 ====== */}
-        <Card
-          title="网关基本信息"
-          extra={<Button size="small" icon={<EditOutlined />} onClick={openEdit}>编辑</Button>}
-        >
-          <Descriptions bordered column={2}>
-            <Descriptions.Item label="设备名称">
-              {device.name ? <span style={{ fontSize: 14 }}>{device.name}</span> : <NoData />}
-            </Descriptions.Item>
-            <Descriptions.Item label="网关编号">
-              <span className="cell-mono">{device.id}</span>
-            </Descriptions.Item>
-            <Descriptions.Item label="所属站点">
-              {device.site_name
-                ? <span>{device.site_name}</span>
-                : <span style={{ color: '#999' }}>未分配</span>}
-            </Descriptions.Item>
-            <Descriptions.Item label="设备类型">
-              {deviceType ? <span>{deviceType}</span> : <NoData />}
-            </Descriptions.Item>
-            <Descriptions.Item label="在线状态">
+        {/* ====== 1. 网关概览（紧凑统计条）====== */}
+        <Card className="device-detail__overview-card">
+          <div className="device-overview">
+            {/* 网关在线状态：沿用 device.status / activationStatus，判定规则不变 */}
+            <div className="device-overview__item">
+              <span className="device-overview__label">网关状态</span>
               <DeviceStatusTag
                 status={device.status as 'online' | 'offline'}
                 activationStatus={device.activationStatus}
               />
-            </Descriptions.Item>
-            <Descriptions.Item label="所属租户">
-              {device.tenant_name
-                ? <Tag color="geekblue" style={{ borderRadius: 4 }}>{device.tenant_name}</Tag>
-                : <span style={{ color: '#999' }}>未分配</span>}
-            </Descriptions.Item>
-            <Descriptions.Item label="最后通信时间（心跳）">
-              {device.last_heartbeat != null
-                ? (
-                  <span style={{ fontSize: 13, color: '#999', fontFamily: 'var(--font-mono)' }}>
-                    {formatTimestamp(device.last_heartbeat)}
-                  </span>
-                )
-                : <NoData />}
-            </Descriptions.Item>
-            <Descriptions.Item label="最后数据上报时间">
-              {device.last_seen
-                ? (
-                  <span style={{ fontSize: 13, color: '#999', fontFamily: 'var(--font-mono)' }}>
-                    {formatTimestamp(device.last_seen)}
-                  </span>
-                )
-                : <NoData />}
-            </Descriptions.Item>
-            <Descriptions.Item label="软件版本">
-              {device.softwareVersion
-                ? <span style={{ fontSize: 13, fontFamily: 'var(--font-mono)' }}>{device.softwareVersion}</span>
-                : <NoData />}
-            </Descriptions.Item>
-            <Descriptions.Item label="ICCID">
-              {device.iccid
-                ? <span style={{ fontSize: 13, fontFamily: 'var(--font-mono)' }}>{device.iccid}</span>
-                : <NoData />}
-            </Descriptions.Item>
-          </Descriptions>
+            </div>
 
-          <div style={{ marginTop: 14, fontSize: 13, color: '#666' }}>
-            告警概况：
-            <span style={{ color: '#ff4d4f', fontWeight: 600, margin: '0 4px' }}>{unresolvedCount}</span>未解决
-            <Divider type="vertical" />
-            <span style={{ color: '#52c41a', fontWeight: 600, margin: '0 4px' }}>{resolvedCount}</span>已解决
-            <Divider type="vertical" />
-            共 {totalAlarmCount} 条
+            <span className="device-overview__sep" />
+
+            <div className="device-overview__item">
+              <span className="device-overview__label">子设备</span>
+              <span className="device-overview__value">{subDeviceTotal}</span>
+            </div>
+            <div className="device-overview__item">
+              <span className="device-overview__label">在线</span>
+              <span className="device-overview__value device-overview__value--online">{subDeviceOnline}</span>
+            </div>
+            <div className="device-overview__item">
+              <span className="device-overview__label">离线</span>
+              <span className="device-overview__value device-overview__value--error">{subDeviceOffline}</span>
+            </div>
+            {/* 未知状态单独展示：既不并入在线，也不并入离线 */}
+            {subDeviceUnknown > 0 && (
+              <div className="device-overview__item">
+                <span className="device-overview__label">未知</span>
+                <span className="device-overview__value device-overview__value--idle">{subDeviceUnknown}</span>
+              </div>
+            )}
+
+            <span className="device-overview__sep" />
+
+            <div className="device-overview__item">
+              <span className="device-overview__label">未解决告警</span>
+              <span className="device-overview__value device-overview__value--error">{unresolvedCount}</span>
+            </div>
+            <div className="device-overview__item">
+              <span className="device-overview__label">已解决</span>
+              <span className="device-overview__value device-overview__value--online">{resolvedCount}</span>
+            </div>
+            <div className="device-overview__item">
+              <span className="device-overview__label">告警总数</span>
+              <span className="device-overview__value">{totalAlarmCount}</span>
+            </div>
           </div>
         </Card>
 
-        {/* ====== 2. 子设备列表 ====== */}
-        <Card title="子设备列表" style={{ marginTop: 16 }} loading={loading && subDeviceRows.length === 0}>
+        {/* ====== 2. 子设备列表（页面主体）====== */}
+        <Card
+          title="子设备列表"
+          className="device-detail__subdevices"
+          style={{ marginTop: 16 }}
+          loading={loading && subDeviceRows.length === 0}
+        >
           <Table
+            className="device-detail__table"
             columns={[
               {
+                // 固定宽度：宽屏下不再无限拉伸（原 1920 下该列占 1071px，内容只有 2~3 个汉字）
                 title: '子设备名称',
                 dataIndex: 'devName',
                 key: 'devName',
+                width: 220,
+                ellipsis: true,
                 render: (name: string | null) => name ? <span style={{ fontSize: 14 }}>{name}</span> : <NoData />,
               },
               {
@@ -573,7 +611,83 @@ const DeviceDetail: React.FC = () => {
           />
         </Card>
 
-        {/* ====== 3. 网关运维（原有远程操作 / 校时，折叠保留）====== */}
+        {/* ====== 3. 网关档案（原「网关基本信息」，默认折叠；字段与数据来源完全不变）====== */}
+        <Card
+          className="device-detail__profile"
+          style={{ marginTop: 16 }}
+          title="网关档案"
+          extra={<Button size="small" icon={<EditOutlined />} onClick={openEdit}>编辑</Button>}
+        >
+          <Collapse
+            ghost
+            defaultActiveKey={[]}
+            items={[
+              {
+                key: 'profile',
+                label: '查看网关基本信息',
+                children: (
+                  <Descriptions bordered size="small" column={2}>
+                    <Descriptions.Item label="设备名称">
+                      {device.name ? <span style={{ fontSize: 14 }}>{device.name}</span> : <NoData />}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="网关编号">
+                      <span className="cell-mono">{device.id}</span>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="所属站点">
+                      {device.site_name
+                        ? <span>{device.site_name}</span>
+                        : <span style={{ color: '#999' }}>未分配</span>}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="设备类型">
+                      {deviceType ? <span>{deviceType}</span> : <NoData />}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="在线状态">
+                      <DeviceStatusTag
+                        status={device.status as 'online' | 'offline'}
+                        activationStatus={device.activationStatus}
+                      />
+                    </Descriptions.Item>
+                    <Descriptions.Item label="所属租户">
+                      {device.tenant_name
+                        ? <Tag color="geekblue" style={{ borderRadius: 4 }}>{device.tenant_name}</Tag>
+                        : <span style={{ color: '#999' }}>未分配</span>}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="最后通信时间（心跳）">
+                      {device.last_heartbeat != null
+                        ? (
+                          <span style={{ fontSize: 13, color: '#999', fontFamily: 'var(--font-mono)' }}>
+                            {formatTimestamp(device.last_heartbeat)}
+                          </span>
+                        )
+                        : <NoData />}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="最后数据上报时间">
+                      {device.last_seen
+                        ? (
+                          <span style={{ fontSize: 13, color: '#999', fontFamily: 'var(--font-mono)' }}>
+                            {formatTimestamp(device.last_seen)}
+                          </span>
+                        )
+                        : <NoData />}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="软件版本">
+                      {device.softwareVersion
+                        ? <span style={{ fontSize: 13, fontFamily: 'var(--font-mono)' }}>{device.softwareVersion}</span>
+                        : <NoData />}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="ICCID">
+                      {device.iccid
+                        ? <span style={{ fontSize: 13, fontFamily: 'var(--font-mono)' }}>{device.iccid}</span>
+                        : <NoData />}
+                    </Descriptions.Item>
+                  </Descriptions>
+                ),
+              },
+            ]}
+          />
+        </Card>
+
+        {/* ====== 4. 网关运维（原有远程操作 / 校时，折叠保留）====== */}
         <Card title="网关运维" style={{ marginTop: 16 }}>
           <Collapse
             ghost
@@ -584,15 +698,6 @@ const DeviceDetail: React.FC = () => {
                 label: '远程操作与校时',
                 children: (
                   <>
-                    {remoteDisabled && (
-                      <Alert
-                        type="warning"
-                        showIcon
-                        style={{ marginBottom: 12 }}
-                        message="设备当前离线"
-                        description="网关未在线时无法下发远程指令（平台需要收到网关的 MQTT 连接与登录）。请等待设备重新上线后再操作。"
-                      />
-                    )}
                     <Space wrap>
                       <Button
                         icon={<SyncOutlined />}
@@ -892,6 +997,7 @@ const DeviceDetail: React.FC = () => {
           />
         </Modal>
       </PageContainer>
+      </div>
     </>
   );
 };

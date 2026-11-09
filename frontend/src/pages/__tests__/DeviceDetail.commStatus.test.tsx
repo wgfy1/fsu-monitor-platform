@@ -61,10 +61,24 @@ jest.mock('../../auth', () => ({
   getToken: () => 't', setAuth: () => {}, clearAuth: () => {},
 }));
 
+// 页面挂载时会订阅 SSE；测试中不建立真实长连接
+jest.mock('../../services/commStatusStream', () => ({
+  openCommStatusStream: jest.fn(),
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const DeviceDetail = require('../DeviceDetail').default;
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const mockedAlarmList = require('../../services/api').alarmApi.list as jest.Mock;
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const mockedOpenStream = require('../../services/commStatusStream').openCommStatusStream as jest.Mock;
+
+beforeEach(() => {
+  mockedOpenStream.mockImplementation(() => ({
+    close: jest.fn(),
+    reconnectNow: jest.fn(),
+  }));
+});
 
 beforeAll(() => {
   (global as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -112,11 +126,17 @@ it('网关详情页展示子设备列表、通信三态与告警状态，并保�
 
   const text = container.textContent || '';
 
-  // 页面结构：网关基本信息 + 子设备列表；远程操作/校时折叠保留
-  expect(text).toContain('网关基本信息');
+  // 页面结构：网关概览 + 子设备列表 + 网关档案（折叠）+ 网关运维（折叠）
+  // 「网关基本信息」改为「网关档案」内的折叠面板，字段与数据来源未变
+  expect(text).toContain('网关档案');
+  expect(text).toContain('查看网关基本信息');
   expect(text).toContain('子设备列表');
   expect(text).toContain('远程操作与校时');
-  expect(text).toContain('告警概况');
+  // 概览条：网关状态 + 子设备计数 + 告警计数（口径与优化前一致）
+  expect(text).toContain('网关状态');
+  expect(text).toContain('未解决告警');
+  expect(text).toContain('已解决');
+  expect(text).toContain('告警总数');
 
   // 子设备名称/编号来自后端
   expect(text).toContain('电池');

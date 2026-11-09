@@ -1115,3 +1115,120 @@ body,
 .push-logs-card .ant-table-tbody > tr:not(.ant-table-measure-row) > td {
   padding: 8px 12px !important;
 }
+
+/* ============================================================
+ * 设备详情页（DeviceDetail）专属样式
+ * 全部限定在 .device-detail 作用域内，不修改全局 .page-container
+ * 或其它列表页的通用表格/卡片规则。
+ * ============================================================ */
+
+/* ---------- 网关概览：一行紧凑统计条 ----------
+ * 不做成大号统计卡片，避免与首页的卡片视觉重复；
+ * 一行内按「网关状态 | 子设备 总数/在线/离线/未知 | 告警 未解决/已解决/总数」分组，
+ * 分组之间用细分隔线区分。窄屏时整体换行，不横向溢出。 */
+.device-overview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  min-width: 0;
+}
+
+.device-overview__item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.device-overview__label {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-muted);
+}
+
+.device-overview__value {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-title);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-overview__value--online { color: var(--state-online-fg); }
+.device-overview__value--error  { color: var(--state-error-fg); }
+.device-overview__value--idle   { color: var(--state-idle-fg); }
+
+/* 分组分隔线：只在有足够宽度时显示，窄屏换行后不产生多余竖线 */
+.device-overview__sep {
+  width: 1px;
+  height: 16px;
+  flex: 0 0 auto;
+  background: #f0f0f0;
+}
+
+/* 概览卡：压缩上下内边距，让首屏能容纳更多内容 */
+.device-detail .device-detail__overview-card > .ant-card-body {
+  padding: 12px 20px;
+}
+
+/* ---------- 子设备列表：详情页专用行高 ----------
+ * 全局 .page-container 的 52px 行高是为列表页设计的；
+ * 详情页只有少量子设备，收紧到 42px 让首屏能看到更多行。
+ * 用 .device-detail 限定，不影响设备管理/站点管理等其它页面。 */
+.device-detail .device-detail__subdevices .ant-table-tbody > tr:not(.ant-table-measure-row) {
+  height: 42px;
+}
+
+.device-detail .device-detail__subdevices .ant-table-tbody > tr:not(.ant-table-measure-row) > td {
+  padding: 8px 12px !important;
+}
+
+/* 表头同步收紧，与 42px 行高保持一致的密度 */
+.device-detail .device-detail__subdevices .ant-table-thead > tr > th {
+  padding: 9px 12px !important;
+}
+
+/* 表格宽度上限：antd 会把容器剩余宽度按比例摊给各列，1920 下「子设备名称」
+ * 会被撑到 1000px+（内容只有 2~3 个汉字）。
+ * 780 = 220 + 180 + 120 + 150 + 110（五列 width 之和）。
+ * 限制到该宽度后各列按 width 精确生效；容器更窄时表格自然收缩，不产生横向滚动。
+ * 剩余空间留白而不是拉伸列 —— 表格是数据密度优先，铺满反而让每列都过宽。 */
+.device-detail .device-detail__table {
+  max-width: 780px;
+}
+
+/* ---------- 网关档案：默认折叠，压缩折叠态高度 ---------- */
+.device-detail .device-detail__profile > .ant-card-body {
+  padding: 0 20px;
+}
+
+/* 折叠面板头去掉多余上下留白（ghost 模式本身无边框） */
+.device-detail .device-detail__profile .ant-collapse-header {
+  padding: 10px 0 !important;
+}
+
+.device-detail .device-detail__profile .ant-collapse-content-box {
+  padding: 0 0 12px !important;
+}
+
+/* 展开后的档案表：紧凑行高，与概览条的密度一致 */
+.device-detail .device-detail__profile .ant-descriptions-item-label,
+.device-detail .device-detail__profile .ant-descriptions-item-content {
+  padding: 6px 12px !important;
+}
+
+/* ---------- 窄屏：概览条更紧凑 ---------- */
+@media (max-width: 1366px) {
+  .device-overview {
+    gap: 6px 14px;
+  }
+
+  .device-overview__value {
+    font-size: 16px;
+  }
+
+  .device-detail .device-detail__overview-card > .ant-card-body {
+    padding: 10px 16px;
+  }
+}

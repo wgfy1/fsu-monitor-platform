@@ -70,15 +70,23 @@ jest.mock('../../auth', () => ({
   getToken: () => 't', setAuth: () => {}, clearAuth: () => {},
 }));
 
+// 页面挂载时会订阅 SSE；测试中不建立真实长连接
+jest.mock('../../services/commStatusStream', () => ({
+  openCommStatusStream: jest.fn(),
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const SubDeviceDetail = require('../SubDeviceDetail').default;
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { deviceApi, alarmApi } = require('../../services/api');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const mockedOpenStream = require('../../services/commStatusStream').openCommStatusStream as jest.Mock;
 
 const mockedHistory = deviceApi.fsuHistory as jest.Mock;
 const mockedLatest = deviceApi.fsuLatest as jest.Mock;
 const mockedMeterOptions = deviceApi.remoteMeterOptions as jest.Mock;
 const mockedAlarms = alarmApi.list as jest.Mock;
+const mockStreamHandle = { close: jest.fn(), reconnectNow: jest.fn() };
 
 const historyData = (_deviceId: string, params: any) =>
   Promise.resolve({
@@ -129,6 +137,7 @@ async function renderAt(path: string) {
 describe('子设备详情页', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockedOpenStream.mockImplementation(() => mockStreamHandle);
     mockedHistory.mockImplementation(historyData);
     mockedLatest.mockImplementation(historyData);
     mockedMeterOptions.mockResolvedValue({
@@ -295,13 +304,16 @@ describe('子设备详情页', () => {
     await cleanup();
   }, 60000);
 
-  it('通信状态通过 30 秒 HTTP 轮询刷新，卸载时清理定时器', async () => {
+  it('通信状态通过 SSE 订阅，不进行 30 秒轮询，卸载时关闭连接', async () => {
     const setIntervalSpy = jest.spyOn(window, 'setInterval');
     const { cleanup } = await renderAt('/devices/GW-001/sub/1061001');
 
-    expect(setIntervalSpy.mock.calls.some((call) => call[1] === 30000)).toBe(true);
+    expect(mockedOpenStream).toHaveBeenCalled();
+    expect(mockedOpenStream.mock.calls[0][0].deviceId).toBe('GW-001');
+    expect(setIntervalSpy.mock.calls.some((call) => call[1] === 30000)).toBe(false);
 
     await cleanup();
+    expect(mockStreamHandle.close).toHaveBeenCalledTimes(1);
     setIntervalSpy.mockRestore();
   }, 60000);
 

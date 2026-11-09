@@ -15,6 +15,7 @@
  *   meterId = 设备下的信号量 —— 与设备数据一起落库
  */
 import { normalizeGwId } from './topics';
+import { publishSubDeviceStatusChange } from './subDeviceStatusEvents';
 
 export interface GatewaySession {
   /** 网关 MAC（去冒号小写） */
@@ -55,6 +56,14 @@ export interface GatewaySession {
 
 /** gwId → session */
 const sessions = new Map<string, GatewaySession>();
+
+/** 两个 devId 列表是否等价（心跳快照与顺序无关） */
+function sameDevIdList(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((devId, i) => devId === sortedB[i]);
+}
 
 /**
  * 登记/更新登录会话（协议 4.1）
@@ -118,6 +127,12 @@ export function touchHeartbeat(params: {
   // 心跳先于 login 到达时（异常时序）不新建会话：设备身份由 login 建立
   if (!s) return null;
 
+  // 覆盖前先保留上一份快照引用，用于判断"子设备状态是否真正变化"。
+  // 只做比较，不另存一份状态（唯一状态仍是下面的 s.online / s.offline）。
+  const prevOnline = s.online;
+  const prevOffline = s.offline;
+  const prevHeartbeatValid = s.heartbeatValid;
+
   s.lastHeartbeatAt = params.now ?? Date.now();
   // online / offline 是**全量快照**（协议 4.2：在线设备列表 / 离线设备列表），
   // 每次有效心跳整批覆盖上一份快照，不做增量合并。
@@ -127,6 +142,15 @@ export function touchHeartbeat(params: {
   // 非法心跳在 handlers 的 validateHeartbeatParams 阶段就被拒绝，不会走到这里，
   // 因此不会覆盖已有的有效快照。
   s.heartbeatValid = true;
+
+  // 只有子设备状态真正变化时才通知 SSE 订阅者：
+  //   - 首次获得有效快照（此前一律按离线展示）也算变化；
+  //   - online/offline 集合未变、仅 lastHeartbeatAt 刷新时不推送。
+  const statusChanged =
+    !prevHeartbeatValid ||
+    !sameDevIdList(prevOnline, params.online) ||
+    !sameDevIdList(prevOffline, params.offline);
+  if (statusChanged) publishSubDeviceStatusChange(gwId);
 
   // 数据自相矛盾：同一 devId 同时出现在两个列表 → 记异常日志（查询时按未知处理）。
   // 在这里记而不是在读取接口里记，避免前端每次轮询都刷同一条日志。
@@ -244,10 +268,22 @@ export function getSubDeviceCommStatuses(
 export function clearHeartbeatStatus(gwId: unknown): void {
   const s = getSession(gwId);
   if (!s) return;
+
+  // 作废前判断是否真的改变了展示状态：已经是"无有效快照"且列表为空时无需重复通知。
+  const statusChanged =
+    s.heartbeatValid ||
+    s.online.length > 0 ||
+    s.offline.length > 0 ||
+    s.lastHeartbeatAt !== null;
+
   s.online = [];
   s.offline = [];
   s.lastHeartbeatAt = null;
   s.heartbeatValid = false;
+
+  // 网关断开 / 新连接接管同样属于"子设备状态变化"（按既有规则变为离线），
+  // 需要通知当前正在查看该网关的页面，而不是等下一次心跳。
+  if (statusChanged) publishSubDeviceStatusChange(s.gwId);
 }
 
 /** 网关是否已登录（下行消息的前置条件） */

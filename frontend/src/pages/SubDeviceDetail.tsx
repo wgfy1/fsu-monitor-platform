@@ -6,6 +6,7 @@ import {
 import { ArrowLeftOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Device, SubDeviceCommStatusEntry } from '../types';
 import { deviceApi } from '../services/api';
+import { openCommStatusStream } from '../services/commStatusStream';
 import { buildSubDeviceList, getSubDeviceDisplayName, SubDeviceListItem } from '../utils/subDevice';
 import { DictionaryState, pickSubDeviceHistoryMeters } from '../utils/meterFilters';
 import { NoData } from '../utils/format';
@@ -55,10 +56,13 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  // 推送序号：HTTP 查询若在推送之后才返回，丢弃其旧快照，避免覆盖较新的状态
+  const statusSeqRef = useRef(0);
 
   /** 加载网关详情、子设备状态、厂家点位字典（三个都是现有只读接口） */
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    const commSeq = statusSeqRef.current;
     setLoading(true);
     setLoadError(null);
     setDictionary({ status: 'loading' });
@@ -79,11 +83,14 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
       if (seq !== loadSeqRef.current) return;
 
       setDevice(deviceRes.data);
-      // 通信状态为空或失败时保留上一份有效数据，避免刷新造成短暂清空
-      setCommEntries((prev) => {
-        const next = commRes.status === 'fulfilled' ? (commRes.value.data?.subDevices ?? []) : [];
-        return next.length > 0 ? next : prev;
-      });
+      // 请求期间收到了 SSE 推送：推送更新，丢弃本次 HTTP 查询结果
+      if (statusSeqRef.current === commSeq) {
+        // 通信状态为空或失败时保留上一份有效数据，避免刷新造成短暂清空
+        setCommEntries((prev) => {
+          const next = commRes.status === 'fulfilled' ? (commRes.value.data?.subDevices ?? []) : [];
+          return next.length > 0 ? next : prev;
+        });
+      }
 
       // 字典状态必须明确区分：成功 / 成功但为空 / 失败。
       // 失败不得回退旧测点；只有明确 dictAvailable=false 的旧设备才允许兜底。
@@ -118,10 +125,13 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
     setSearchParams(next, { replace: true });
   }, [rawTab, tab, searchParams, setSearchParams]);
 
-  /** 仅刷新子设备通信状态（页面恢复前台时补拉，不重载整页） */
+  /** 仅刷新子设备通信状态（SSE 重连 / 页面恢复前台时补拉，不重载整页） */
   const refreshCommStatus = useCallback(async () => {
+    const seq = statusSeqRef.current;
     try {
       const res = await deviceApi.subDeviceCommStatus(deviceId);
+      // 请求期间收到了 SSE 推送：推送更新，丢弃本次 HTTP 查询结果
+      if (statusSeqRef.current !== seq) return;
       const next = res.data?.subDevices ?? [];
       // 空列表可能是瞬态（字典/心跳尚未就绪）：保持上一份有效清单，避免页面误判子设备不存在
       if (next.length > 0) setCommEntries(next);
@@ -130,23 +140,37 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
     }
   }, [deviceId]);
 
-  /** 厂家心跳是周期上报：用轻量轮询让子设备通信状态跟随最新上报更新 */
+  /**
+   * 子设备通信状态实时推送（SSE）
+   * 后端仅在心跳导致状态真正变化时推送；连接断开不改变页面状态。
+   */
   useEffect(() => {
-    const timer = setInterval(refreshCommStatus, 30000);
-    return () => clearInterval(timer);
-  }, [refreshCommStatus]);
+    const handle = openCommStatusStream({
+      deviceId,
+      onStatus: (payload) => {
+        // 只处理当前网关（推送客户端已过滤，这里再做一层防御）
+        if (payload.deviceId !== deviceId) return;
+        const next = payload.subDevices ?? [];
+        if (next.length > 0) {
+          statusSeqRef.current += 1;
+          setCommEntries(next);
+        }
+      },
+      onReconnect: () => { void refreshCommStatus(); },
+    });
 
-  /** 页面从后台恢复到前台：补拉一次通信状态 */
-  useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
       void refreshCommStatus();
+      handle.reconnectNow();
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      handle.close();
     };
-  }, [refreshCommStatus]);
+  }, [deviceId, refreshCommStatus]);
 
   /** 仅刷新设备详情（设备数据远程刷新后调用），不重置页面其它状态 */
   const reloadDevice = async () => {

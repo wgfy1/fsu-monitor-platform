@@ -3,7 +3,9 @@ import DeviceService from '../services/deviceService';
 import DataService from '../services/dataService';
 import AlarmService from '../services/alarmService';
 import database from '../models/database';
-import { requireAdmin, requirePlatformAdmin, isPlatformOperator } from '../middleware/auth';
+import {
+  requireAdmin, requirePlatformAdmin, isPlatformOperator, resolveUserFromRequest,
+} from '../middleware/auth';
 // 远程功能（重启/OTA）复用厂家协议层已实现的下行能力，不重复实现 MQTT
 import { reboot, ota, DownstreamError, codeMessage } from '../protocols/fsu/downstream';
 // 平台主动查询/设置（协议 4.5 getData / 4.6 getAlarm / 4.7 setData）同样经由
@@ -12,10 +14,14 @@ import {
   remoteGetData, remoteGetAlarm, remoteSetData, listRemoteMeterOptions,
   RemoteOpError,
 } from '../services/remoteService';
-// 平台主动校时（协议 4.8，平台→网关）：设备校时配置的读写
+// 平台主动校时（协议 4.8，平台→网关）：设备校时配置的读写 + 手动立即校时
 import NtpConfigService from '../services/ntpConfigService';
 // 子设备通信状态：厂家心跳（协议 4.2）落网关会话，这里只读暴露给前端
 import { getSubDeviceCommStatuses, getSession } from '../protocols/fsu/session';
+// 状态真正变化时由 touchHeartbeat()/clearHeartbeatStatus() 发出通知，SSE 路由据此推送
+import { subscribeSubDeviceStatus } from '../protocols/fsu/subDeviceStatusEvents';
+// SSE 连接生命周期（断开监听必须在任何 await 之前注册，避免监听器/定时器泄漏）
+import { beginSubDeviceCommStatusStream } from './subDeviceCommStatusStream';
 // 功能子设备由厂家字典动态识别（不写死 devId）
 import {
   loadMeterDictionary, parseMeterDictionary, pickFunctionalSubDevices,
@@ -251,6 +257,33 @@ router.get('/:id/fsu-history', async (req: Request, res: Response) => {
 });
 
 /**
+ * 组装某网关当前完整的子设备通信状态
+ *
+ * GET 查询与 SSE 推送共用同一份逻辑，保证两条路径的判定结果完全一致：
+ *   - 子设备范围由厂家字典动态识别（不写死 devId）；
+ *   - 字典尚未上报时，只返回心跳里实际出现过的 devId（devName 未知）；
+ *   - 状态判定全部交给 getSubDeviceCommStatuses()，这里不做任何二次推断。
+ */
+async function buildSubDeviceCommStatusPayload(deviceId: string) {
+  const entries = parseMeterDictionary(await loadMeterDictionary(deviceId));
+  let subDevices = pickFunctionalSubDevices(entries).map((o) => ({
+    devId: o.devId,
+    devName: o.devName,
+  }));
+
+  // 字典尚未上报时的兜底：只返回心跳里实际出现过的 devId（devName 未知）。
+  // 不据此臆造"功能子设备"，仅保证图标在字典到达前也能反映厂家上报。
+  if (subDevices.length === 0) {
+    const s = getSession(deviceId);
+    subDevices = Array.from(new Set([...(s?.online ?? []), ...(s?.offline ?? [])]))
+      .map((devId) => ({ devId, devName: null }));
+  }
+
+  const result = getSubDeviceCommStatuses(deviceId, subDevices);
+  return { deviceId, ...result };
+}
+
+/**
  * 功能子设备的通信状态（只读）
  * GET /api/devices/:id/sub-device-comm-status
  *
@@ -260,9 +293,6 @@ router.get('/:id/fsu-history', async (req: Request, res: Response) => {
  *
  * 不使用以下任何推断方式：MQTT 网关连接状态、最后上报时间、是否存在告警、
  * 监控点值（meterId=0 的取值）、平台自设的心跳超时阈值。
- *
- * 子设备范围：由厂家字典经 pickFunctionalSubDevices() **动态识别**
- * （自动排除网关自身「设备信息」条目），不写死任何 devId。
  *
  * 返回：
  *   {
@@ -280,28 +310,72 @@ router.get('/:id/sub-device-comm-status', async (req: Request, res: Response) =>
     const device = await DeviceService.getDeviceById(req.params.id, deviceScope(req.user));
     if (!device) return res.sendNotFound('设备不存在');
 
-    const deviceId = String(device.id);
-    // 功能子设备：来自厂家 uploadDevInfo 字典，动态识别、不写死
-    const entries = parseMeterDictionary(await loadMeterDictionary(deviceId));
-    let subDevices = pickFunctionalSubDevices(entries).map((o) => ({
-      devId: o.devId,
-      devName: o.devName,
-    }));
-
-    // 字典尚未上报时的兜底：只返回心跳里实际出现过的 devId（devName 未知）。
-    // 不据此臆造"功能子设备"，仅保证图标在字典到达前也能反映厂家上报。
-    if (subDevices.length === 0) {
-      const s = getSession(deviceId);
-      subDevices = Array.from(new Set([...(s?.online ?? []), ...(s?.offline ?? [])]))
-        .map((devId) => ({ devId, devName: null }));
-    }
-
-    const result = getSubDeviceCommStatuses(deviceId, subDevices);
-    res.sendSuccess({ deviceId, ...result }, '获取子设备通信状态成功');
+    const payload = await buildSubDeviceCommStatusPayload(String(device.id));
+    res.sendSuccess(payload, '获取子设备通信状态成功');
   } catch (error) {
     console.error('获取子设备通信状态失败:', error);
     res.sendServerError('获取子设备通信状态失败');
   }
+});
+
+/**
+ * 子设备通信状态实时推送（SSE）
+ * GET /api/devices/:id/sub-device-comm-status/stream
+ *
+ * 与 GET /:id/sub-device-comm-status 复用**完全相同**的鉴权、租户过滤与状态组装：
+ *   - 初始鉴权：/api 已统一挂 authMiddleware；
+ *   - 长连接复核：每 5 分钟用同一个 resolveUserFromRequest() 重新校验 Token/账号状态，
+ *     再用 getDeviceById(..., deviceScope(user)) 复核设备仍属于当前租户；
+ *   - 状态：buildSubDeviceCommStatusPayload()。
+ *
+ * 推送时机：
+ *   - 连接建立后立即推送一次当前完整状态；
+ *   - 之后仅在 touchHeartbeat()/clearHeartbeatStatus() 判定状态**真正变化**时推送
+ *     （online/offline 集合未变、仅刷新心跳时间时不推送）；
+ *   - 每 25 秒只发送一行 SSE 注释保活，不携带业务数据。
+ *
+ * 连接生命周期由 beginSubDeviceCommStatusStream 管理：
+ *   - 在任何 await 之前注册 req/res 断开监听；
+ *   - await 返回后若连接已断开，立即返回，不订阅、不建定时器、不写响应。
+ */
+router.get('/:id/sub-device-comm-status/stream', async (req: Request, res: Response) => {
+  // 必须在任何 await 之前建立生命周期（内部立即注册断开监听）
+  let deviceId = '';
+  const stream = beginSubDeviceCommStatusStream(req, res, {
+    loadPayload: buildSubDeviceCommStatusPayload,
+    subscribe: subscribeSubDeviceStatus,
+    // 复用与 authMiddleware / 设备详情完全相同的校验，不新增第二套权限规则：
+    //   1) resolveUserFromRequest：Token + users.status + 最新 role/tenant
+    //   2) getDeviceById + deviceScope：设备存在且仍属于当前租户
+    revalidate: async () => {
+      if (!deviceId) return false;
+      const { user } = await resolveUserFromRequest(req);
+      if (!user) return false;
+      const device = await DeviceService.getDeviceById(deviceId, deviceScope(user));
+      return !!device;
+    },
+  });
+
+  const device = await DeviceService.getDeviceById(req.params.id, deviceScope(req.user))
+    .catch((error) => {
+      console.error('建立子设备通信状态推送失败:', error);
+      return undefined;
+    });
+
+  // 关键：await 期间客户端可能已断开，禁止再订阅事件、创建定时器或写入响应
+  if (stream.closed || req.destroyed || res.destroyed) return;
+
+  if (device === undefined) {
+    res.sendServerError('建立子设备通信状态推送失败');
+    return;
+  }
+  if (!device) {
+    res.sendNotFound('设备不存在');
+    return;
+  }
+
+  deviceId = String(device.id);
+  stream.start(deviceId);
 });
 
 /**
