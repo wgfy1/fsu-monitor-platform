@@ -441,10 +441,14 @@ export interface AlarmNotifyConfig {
   enabled: number;
   /** 钉钉通道开关: 1=开 */
   dingtalk_enabled: number;
-  /** 钉钉群机器人 Webhook URL（含 access_token） */
-  dingtalk_webhook: string | null;
-  /** 钉钉加签密钥（空=不加密） */
-  dingtalk_secret: string | null;
+  /** 是否已配置钉钉 Webhook（**不返回地址本身**） */
+  dingtalk_webhook_set?: boolean;
+  /** Webhook access_token 末 6 位，仅用于辨认机器人；未配置为 null */
+  dingtalk_webhook_token_tail?: string | null;
+  /** 是否已配置钉钉加签密钥（**不是密钥本身**） */
+  dingtalk_secret_set?: boolean;
+  /** 当前生效的租户范围（null=平台级） */
+  tenantId?: string | null;
   /** 短信通道开关: 1=开（预留） */
   sms_enabled: number;
   /** 短信接收手机号，逗号分隔（预留） */
@@ -455,6 +459,24 @@ export interface AlarmNotifyConfig {
   updated_at: number;
   /** 短信供应商是否已接入（后端附加字段，当前恒 false） */
   smsProviderAvailable?: boolean;
+}
+
+/**
+ * 保存配置的请求体
+ *
+ * dingtalk_webhook / dingtalk_secret 共用同一套三态语义：
+ *   - 不传 / null → 不修改（沿用库中原值）
+ *   - ''          → 显式清除
+ *   - 非空字符串   → 更新为新值
+ */
+export interface AlarmNotifyConfigPatch {
+  enabled?: number;
+  dingtalk_enabled?: number;
+  dingtalk_webhook?: string | null;
+  dingtalk_secret?: string | null;
+  sms_enabled?: number;
+  sms_numbers?: string;
+  dedupe_minutes?: number;
 }
 
 /** 告警推送记录 */

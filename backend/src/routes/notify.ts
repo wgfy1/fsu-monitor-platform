@@ -47,15 +47,33 @@ router.get('/config', async (req: Request, res: Response) => {
   try {
     const { tenantId } = resolveScope(req);
     const config = await NotifyService.getConfig(tenantId);
+
+    // 凭据脱敏：**绝不**把 dingtalk_webhook / dingtalk_secret 明文返回给前端。
+    //
+    // Webhook 里带着 access_token，拿到它就能直接往群里发消息，敏感级别与
+    // 加签密钥相同。前端只需要知道「是否已配置」与一个不可用的尾号提示；
+    // 保存时若用户未改动该字段，前端不提交它，后端沿用库中原值。
+    const { dingtalk_secret, dingtalk_webhook, ...safeConfig } = config;
+
+    // 只提取 access_token 的**末 6 位**作为「这是哪一个机器人」的辨识提示。
+    // 这不足以还原凭据（token 是 64 位随机串），也不会拼出可用的 URL。
+    const tokenMatch = String(dingtalk_webhook || '').match(/access_token=([^&\s]+)/);
+    const webhookTokenTail = tokenMatch ? tokenMatch[1].slice(-6) : null;
+
     res.sendSuccess({
-      ...config,
+      ...safeConfig,
+      dingtalk_secret_set: !!dingtalk_secret,
+      // Webhook 已脱敏：只给「是否配置」与尾号，不回传地址本身
+      dingtalk_webhook_set: !!dingtalk_webhook,
+      dingtalk_webhook_token_tail: webhookTokenTail,
       // 当前生效的租户范围（前端据此显示在管理哪个租户的配置）
       tenantId,
       // 短信供应商是否已接入（预留扩展，当前恒 false，接入真实短信后由 .env 控制）
       smsProviderAvailable: isSmsProviderAvailable()
     }, '获取推送配置成功');
   } catch (error) {
-    console.error('获取推送配置失败:', error);
+    // 不打印 config 内容：其中含完整 Webhook / Secret
+    console.error('获取推送配置失败:', error instanceof Error ? error.message : 'unknown');
     res.sendServerError('获取推送配置失败');
   }
 });
@@ -75,8 +93,22 @@ router.put('/config', async (req: Request, res: Response) => {
     for (const key of ['enabled', 'dingtalk_enabled', 'sms_enabled'] as const) {
       if (body[key] !== undefined) patch[key] = body[key] ? 1 : 0;
     }
-    if (body.dingtalk_webhook !== undefined) patch.dingtalk_webhook = String(body.dingtalk_webhook);
-    if (body.dingtalk_secret !== undefined) patch.dingtalk_secret = String(body.dingtalk_secret);
+    // Webhook 三态（与 dingtalk_secret 保持一致的约定）：
+    //   - 字段不传 / 传 null → 不修改（沿用库中原值）
+    //   - 传空字符串 ''      → 显式清除
+    //   - 传非空字符串       → 更新为新地址
+    // 前端拿不到明文，因此「打开页面→保存」绝不会把已有 Webhook 清空。
+    if (body.dingtalk_webhook !== undefined && body.dingtalk_webhook !== null) {
+      patch.dingtalk_webhook = String(body.dingtalk_webhook);
+    }
+    // 加签密钥：前端拿不到明文，因此约定
+    //   - 字段不传 / 传 null → 不修改（沿用库中原值）
+    //   - 传空字符串 ''      → 显式清除密钥
+    //   - 传非空字符串       → 更新为新密钥
+    // 这样「打开页面→保存」不会把已有密钥意外清空。
+    if (body.dingtalk_secret !== undefined && body.dingtalk_secret !== null) {
+      patch.dingtalk_secret = String(body.dingtalk_secret);
+    }
     if (body.sms_numbers !== undefined) patch.sms_numbers = String(body.sms_numbers);
     if (body.dedupe_minutes !== undefined) patch.dedupe_minutes = Number(body.dedupe_minutes);
 

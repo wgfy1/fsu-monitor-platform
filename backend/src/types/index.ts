@@ -223,6 +223,32 @@ export interface AlarmNotifyConfig {
 }
 
 /**
+ * GET /api/notify/config 的响应体（脱敏版）
+ *
+ * 与 AlarmNotifyConfig 的区别：**不包含任何凭据明文** ——
+ *   - dingtalk_webhook：含 access_token，拿到即可往群里发消息，必须脱敏；
+ *   - dingtalk_secret ：加签密钥，同样不得外传。
+ * 只提供「是否已配置」与一个不可用的尾号提示。
+ * 凭据永不离开服务端 —— 保存时前端不传该字段即沿用原值。
+ */
+export interface AlarmNotifyConfigSafe extends Omit<AlarmNotifyConfig, 'dingtalk_secret' | 'dingtalk_webhook'> {
+  /** 是否已配置钉钉加签密钥（不暴露密钥本身） */
+  dingtalk_secret_set: boolean;
+  /** 是否已配置钉钉 Webhook（不暴露地址与 access_token） */
+  dingtalk_webhook_set: boolean;
+  /**
+   * Webhook access_token 的末 6 位，仅用于让用户辨认「是哪个机器人」。
+   * token 为 64 位随机串，末 6 位不足以还原凭据，也拼不出可用 URL。
+   * 未配置时为 null。
+   */
+  dingtalk_webhook_token_tail: string | null;
+  /** 当前生效的租户范围（null=平台级） */
+  tenantId: string | null;
+  /** 短信供应商是否已接入（预留扩展） */
+  smsProviderAvailable: boolean;
+}
+
+/**
  * 告警推送记录（每次发送尝试留痕）
  */
 export interface AlarmPushLog {

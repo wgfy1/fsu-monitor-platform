@@ -20,7 +20,8 @@ import DeviceList from './pages/DeviceList';
 import DeviceDetail from './pages/DeviceDetail';
 import SubDeviceDetail from './pages/SubDeviceDetail';
 import AlarmCenter from './pages/AlarmCenter';
-import AlarmNotify from './pages/AlarmNotify';
+import SmsNotify from './pages/SmsNotify';
+import DingTalkNotify from './pages/DingTalkNotify';
 import Login from './pages/Login';
 import Users from './pages/Users';
 import { User } from './types';
@@ -61,13 +62,18 @@ const MENU_ITEMS = (user: User) => [
     icon: <AlertOutlined />,
     label: '告警中心'
   },
-  // 告警推送：平台管理员（可切换各租户）与租户账号（含普通租户用户，只能配置本租户）
-  // 无权访问的账号（无租户归属的非管理员）由后端拒绝，前端也不展示入口
+  // 消息管理：原「告警推送」升级为一级菜单，下挂两个独立渠道页面。
+  // 平台管理员（可切换各租户）与租户账号（只能配置本租户）可见；
+  // 无权访问的账号（无租户归属的非管理员）由后端拒绝，前端也不展示入口。
   ...(canUseNotify(user)
     ? [{
-        key: '/notify',
+        key: '/message',
         icon: <SendOutlined />,
-        label: '告警推送'
+        label: '消息管理',
+        children: [
+          { key: '/message/sms', label: '短信推送' },
+          { key: '/message/dingtalk', label: '钉钉推送' }
+        ]
       }]
     : []),
   // 租户管理：仅平台管理员（租户账号看不到，后端同样强制 requirePlatformAdmin）
@@ -184,12 +190,21 @@ const AppLayout: React.FC = () => {
     return <Navigate to="/login" replace />;
   }
 
-  // 当前激活的菜单key：取路径的第一段。
-  // 首页的 pathname 是 '/'，取不到任何段 —— 必须回落到 '/'，
-  // 否则会拼出 '/undefined'，首页时菜单一项都不高亮。
+  // 当前激活的菜单 key
+  //
+  // 默认取路径的第一段（首页 '/' 取不到段，必须回落到 '/'，
+  // 否则会拼出 '/undefined'，首页时菜单一项都不高亮）。
   // 子路径（如 /devices/xxx 设备详情）同样归属其一级菜单。
+  //
+  // 「消息管理」是唯一带二级菜单的模块：/message/sms、/message/dingtalk
+  // 要精确高亮对应的子项（而不是父项），否则两个页面在菜单上无法区分。
+  // 父项 '/message' 本身不是页面，只作为分组容器。
   const firstSegment = location.pathname.split('/').filter(Boolean)[0];
   const selectedKey = firstSegment ? `/${firstSegment}` : '/';
+  const isMessageSection = firstSegment === 'message';
+  const selectedKeys = isMessageSection ? [location.pathname] : [selectedKey];
+  // 进入任一子页时展开「消息管理」分组
+  const openKeys = isMessageSection ? ['/message'] : undefined;
 
   const handleLogout = () => {
     authApi.logout().catch(() => { /* 无状态登出，忽略失败 */ });
@@ -231,7 +246,9 @@ const AppLayout: React.FC = () => {
             <Menu
               theme="dark"
               mode="inline"
-              selectedKeys={[selectedKey]}
+              selectedKeys={selectedKeys}
+              // 进入消息管理任一子页时展开该分组；其它模块不强制展开/收起
+              defaultOpenKeys={openKeys}
               style={{ background: 'transparent', borderRight: 0 }}
               items={MENU_ITEMS(user)}
               onClick={({ key }) => navigate(key)}
@@ -292,10 +309,25 @@ const AppLayout: React.FC = () => {
             <Route path="/devices/:id" element={<DeviceDetail />} />
             <Route path="/devices/:id/sub/:devId" element={<SubDeviceDetail />} />
             <Route path="/alarms" element={<AlarmCenter />} />
-            {/* 与后端 /api/notify 的访问控制对齐：无权限账号直达该路径回首页 */}
+            {/* 消息管理：原「告警推送」拆分为两个独立渠道页面。
+                权限与后端 /api/notify 的访问控制对齐：无权限账号直达该路径回首页。 */}
+            <Route
+              path="/message"
+              element={<Navigate to="/message/dingtalk" replace />}
+            />
+            <Route
+              path="/message/sms"
+              element={canUseNotify(user) ? <SmsNotify /> : <Navigate to="/" replace />}
+            />
+            <Route
+              path="/message/dingtalk"
+              element={canUseNotify(user) ? <DingTalkNotify /> : <Navigate to="/" replace />}
+            />
+            {/* 旧链接兼容：原「告警推送」路径重定向到钉钉推送页，
+                避免已收藏/已分享的 /notify 链接失效 */}
             <Route
               path="/notify"
-              element={canUseNotify(user) ? <AlarmNotify /> : <Navigate to="/" replace />}
+              element={canUseNotify(user) ? <Navigate to="/message/dingtalk" replace /> : <Navigate to="/" replace />}
             />
             {/* 与后端 /api/tenants 的 requirePlatformAdmin 对齐 */}
             <Route

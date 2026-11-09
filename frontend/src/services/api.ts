@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { ApiResponse, Device, Alarm, AlarmStats, PlatformConfig, User, UserRole, LoginResult, AlarmNotifyConfig, AlarmPushLog, NotifyChannel, Site, SiteStats, RegionNode, Tenant, TenantDeletePreview, RemoteGetDataResult, RemoteGetAlarmResult, RemoteSetDataResult, RemoteSetDataItem, RemoteMeterOptionsResult, NtpConfig, DeviceImportPreview, DeviceImportConfirm, SubDeviceOption, SubDeviceCommStatusResult } from '../types';
+import { ApiResponse, Device, Alarm, AlarmStats, PlatformConfig, User, UserRole, LoginResult, AlarmNotifyConfig, AlarmNotifyConfigPatch, AlarmPushLog, NotifyChannel, Site, SiteStats, RegionNode, Tenant, TenantDeletePreview, RemoteGetDataResult, RemoteGetAlarmResult, RemoteSetDataResult, RemoteSetDataItem, RemoteMeterOptionsResult, NtpConfig, DeviceImportPreview, DeviceImportConfirm, SubDeviceOption, SubDeviceCommStatusResult } from '../types';
 import { getToken, clearAuth } from '../auth';
 
 // 创建axios实例
@@ -604,8 +604,11 @@ export const notifyApi = {
 
   /**
    * 保存推送配置（可传任意子集）
+   *
+   * dingtalk_secret 三态：不传=沿用原值 / ''=清除 / 非空=更新。
+   * 前端拿不到密钥明文，因此「不修改」时务必**不要**传该字段。
    */
-  updateConfig: (data: Partial<AlarmNotifyConfig>, tenantId?: string | null): Promise<ApiResponse<null>> => {
+  updateConfig: (data: AlarmNotifyConfigPatch, tenantId?: string | null): Promise<ApiResponse<null>> => {
     return apiClient.put('/notify/config', data, {
       params: tenantId ? { tenantId } : undefined
     });
