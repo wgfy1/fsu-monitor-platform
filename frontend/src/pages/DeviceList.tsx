@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Table, Input, Button, Space, message, Modal, Tooltip, Form, Input as AntInput, Select, Alert, Upload, Tag, Spin } from 'antd';
 import { ReloadOutlined, PlusOutlined, DeleteOutlined, ExclamationCircleOutlined, TeamOutlined, UploadOutlined, DownloadOutlined, ImportOutlined } from '@ant-design/icons';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { Device, Site, DeviceImportPreview } from '../types';
 import { deviceApi, siteApi, tenantApi } from '../services/api';
 import { formatTimestamp } from '../utils/date';
@@ -9,6 +9,12 @@ import { PillTag, NoData } from '../utils/format';
 import DeviceStatusTag from '../components/DeviceStatusTag';
 import PageContainer from '../components/PageContainer';
 import { getStoredUser } from '../auth';
+import {
+  DeviceListQuery,
+  buildDeviceListUrl,
+  deviceListQueryParams,
+  parseDeviceListQuery,
+} from '../utils/deviceListState';
 
 /** 归属筛选框的「全部」选项值：归属租户/归属站点两个下拉共用（不选/清空等价于它） */
 const FILTER_ALL = '__all__';
@@ -78,26 +84,43 @@ function matchDeviceStatus(d: Device, statusFilter: DeviceStatusFilter): boolean
  */
 const DeviceList: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const [, setSearchParams] = useSearchParams();
   const [loading, setLoading] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
-  const [searchText, setSearchText] = useState('');
   // 批量删除：已勾选的设备ID（preserveSelectedRowKeys 保证翻页不丢）
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [batchDeleting, setBatchDeleting] = useState(false);
-  // 分页受控：批量删除后当前页可能被删空，需要回退页码避免空白页
-  const [pagination, setPagination] = useState({ current: 1, pageSize: 10 });
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addForm] = Form.useForm();
   const [adding, setAdding] = useState(false);
+
+  // ===== 列表查询状态：全部来自 URL query（刷新/后退/从详情返回都能原样还原） =====
+  // 不再用 useState 保存页码与筛选 —— 那正是"返回后回到第 1 页"的根因。
+  const query = parseDeviceListQuery(location.search);
+  const searchText = query.q;
+  // 分页器的 pageSize 直接来自 URL；current 在 filteredDevices 之后按实际数据量钳制
+  // （见下方 pagination），这里保留 URL 原始 page 供批量删除逻辑判断。
+  const pageSize = query.pageSize;
   // 归属筛选按角色二选一（互斥）：
   //  - 平台管理员：归属租户（不选/清空=全部 | FILTER_PLATFORM=平台 | 租户ID=指定租户）
   //  - 普通租户  ：归属站点（不选/清空=全部 | 站点ID=指定站点）
-  // 两者都默认不选中，控件显示各自占位文字。
-  const [filterTenant, setFilterTenant] = useState<string | undefined>(undefined);
-  const [filterSite, setFilterSite] = useState<number | string | undefined>(undefined);
+  // URL 里的空值渲染为 undefined，控件显示各自的占位文字。
+  const filterTenant = query.tenant || undefined;
+  const filterSite = query.site || undefined;
   // 设备状态筛选：直接复用 devices.status 字段（online / offline），
   // 不重新定义在线判断规则，也不把任何其他状态并入离线。
-  const [filterStatus, setFilterStatus] = useState<DeviceStatusFilter>('all');
+  const filterStatus = query.status as DeviceStatusFilter;
+
+  /**
+   * 更新 URL query（本页唯一的状态写入方式）
+   * replace=true 时不新增历史记录：翻页/改筛选是「同一页面上的连续操作」，
+   * 不该在浏览器后退栈里留下一串中间状态 —— 用户从详情页后退时应该直接回到
+   * 离开列表那一刻的地址。
+   */
+  const updateQuery = (patch: Partial<DeviceListQuery>) => {
+    setSearchParams(deviceListQueryParams({ ...query, ...patch }), { replace: true });
+  };
   // 本租户站点（下拉选项；后端 /api/sites 已按登录租户强制隔离）
   const [sites, setSites] = useState<Site[]>([]);
   // 全部正式租户（一个租户可拥有多个设备，因此**不排除**已绑定账号的租户）
@@ -257,12 +280,17 @@ const DeviceList: React.FC = () => {
 
   useEffect(() => { loadDevices(); }, []);
 
-  // 关键词 / 归属 / 状态筛选变化后回到第 1 页：
-  // 筛选是在已加载列表上做的客户端过滤，结果集可能比当前页码还短，
-  // 停留在旧页码会渲染出空白页（分页是受控的，不会自动回退）。
-  useEffect(() => {
-    setPagination((prev) => (prev.current === 1 ? prev : { ...prev, current: 1 }));
-  }, [searchText, filterTenant, filterSite, filterStatus]);
+  /**
+   * 进入设备详情
+   * 把当前完整列表地址（含页码/筛选 query）作为路由 state 带过去，
+   * 详情页「返回列表」据此导航；多级导航中会原样透传。
+   * 用 push 而非 replace：浏览器后退要能回到列表。
+   */
+  const openDeviceDetail = (deviceId: string) => {
+    navigate(`/devices/${encodeURIComponent(deviceId)}`, {
+      state: { fromList: buildDeviceListUrl(query) },
+    });
+  };
 
   const handleDelete = (deviceId: string) => {
     Modal.confirm({
@@ -335,14 +363,13 @@ const DeviceList: React.FC = () => {
           message.success(`成功删除 ${deleted} 台设备`);
           setSelectedRowKeys([]);
 
-          // 重新拉取；若当前页已被删空则回退到最后一页
+          // 重新拉取；若当前页已被删空则把 URL 里的页码修正到最后一页
           // （按当前生效的同一套筛选条件统计剩余条数，避免页码与列表对不上）
+          // 这里用 URL 原始 page 判断，而不是渲染层钳制后的 pagination.current。
           const fresh = await loadDevices();
           const remain = applyFilters(fresh).length;
-          setPagination((prev) => {
-            const maxPage = Math.max(1, Math.ceil(remain / prev.pageSize));
-            return prev.current > maxPage ? { ...prev, current: maxPage } : prev;
-          });
+          const maxPage = Math.max(1, Math.ceil(remain / pageSize));
+          if (query.page > maxPage) updateQuery({ page: maxPage });
         } catch (error: any) {
           // 保留选择状态，方便用户处理后重试
           message.error(error.message || '批量删除设备失败');
@@ -370,6 +397,24 @@ const DeviceList: React.FC = () => {
     );
 
   const filteredDevices = applyFilters(devices);
+
+  /**
+   * 分页配置
+   *
+   * `current` 是**衍生值**：URL 里的 page 可能超出实际页数（数据被别人删了、
+   * 手动改地址栏、复制了旧的分享链接）。antd Table 的 current 是受控值，
+   * 越界时它不会自动回退，而是直接 slice 出空数组 → 表格空白但分页器仍高亮旧页码。
+   *
+   * 因此这里按**实际筛选后的数据量**钳制：
+   *   - pageCount 至少为 1（空列表时页码显示 1，而不是 0）；
+   *   - current 不超过 pageCount；
+   *   - **不修改 URL**，也不改变 query.page 的原始值 —— 只是渲染层的兜底。
+   */
+  const pageCount = Math.max(1, Math.ceil(filteredDevices.length / pageSize));
+  const pagination = {
+    current: Math.min(query.page, pageCount),
+    pageSize,
+  };
 
   const columns: any[] = [
     {
@@ -551,7 +596,9 @@ const DeviceList: React.FC = () => {
           <Input.Search
             placeholder="请输入设备ID"
             value={searchText}
-            onChange={e => setSearchText(e.target.value)}
+            // 关键词变化必须回到第 1 页：过滤后的结果集可能比当前页码还短，
+            // 停留在旧页码会渲染出空白页（分页是受控的，不会自动回退）。
+            onChange={e => updateQuery({ q: e.target.value, page: 1 })}
             style={{ width: 240 }}
             allowClear
           />
@@ -561,7 +608,7 @@ const DeviceList: React.FC = () => {
             placeholder="设备状态"
             style={{ width: 130 }}
             value={filterStatus}
-            onChange={(v) => setFilterStatus(v ?? 'all')}
+            onChange={(v) => updateQuery({ status: v ?? 'all', page: 1 })}
             allowClear
             options={[
               { value: 'all', label: '全部状态' },
@@ -579,7 +626,7 @@ const DeviceList: React.FC = () => {
               placeholder="归属租户"
               style={{ width: 200 }}
               value={filterTenant}
-              onChange={(v) => setFilterTenant(v)}
+              onChange={(v) => updateQuery({ tenant: v ?? '', page: 1 })}
               allowClear
               showSearch
               optionFilterProp="label"
@@ -594,7 +641,7 @@ const DeviceList: React.FC = () => {
               placeholder="归属站点"
               style={{ width: 200 }}
               value={filterSite}
-              onChange={(v) => setFilterSite(v)}
+              onChange={(v) => updateQuery({ site: v ?? '', page: 1 })}
               allowClear
               showSearch
               optionFilterProp="label"
@@ -622,7 +669,7 @@ const DeviceList: React.FC = () => {
             preserveSelectedRowKeys: true
           } : undefined}
           onRow={(record) => ({
-            onClick: () => navigate(`/devices/${record.id}`),
+            onClick: () => openDeviceDetail(record.id),
             style: { cursor: 'pointer', height: 48 }
           })}
           pagination={{
@@ -630,7 +677,10 @@ const DeviceList: React.FC = () => {
             pageSize: pagination.pageSize,
             showSizeChanger: true,
             showTotal: (total) => `共 ${total} 台设备`,
-            onChange: (page, pageSize) => setPagination({ current: page, pageSize })
+            // 页码/每页条数写进 URL（replace，见 updateQuery）；
+            // 改每页条数时回到第 1 页，与 antd 分页器自身的语义一致
+            onChange: (page, pageSize) =>
+              updateQuery(pageSize !== pagination.pageSize ? { page: 1, pageSize } : { page })
           }}
         />
 

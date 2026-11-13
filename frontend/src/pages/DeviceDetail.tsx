@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import {
   Alert, Button, Card, Col, Collapse, Descriptions, Divider, Dropdown, Form, Input,
   Modal, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip, message,
@@ -21,6 +21,10 @@ import { NoData, PillTag } from '../utils/format';
 import DeviceStatusTag from '../components/DeviceStatusTag';
 import CommStatusTag from '../components/CommStatusTag';
 import PageContainer from '../components/PageContainer';
+import {
+  resolveDeviceDetailBackUrl,
+  pickDeviceListContext,
+} from '../utils/deviceListState';
 import {
   SubDeviceListItem,
   buildSubDeviceList,
@@ -54,6 +58,10 @@ interface AlarmOverview {
 const DeviceDetail: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  // 列表来源上下文（fromList）：从列表进来时才有。
+  // 跳转子设备详情时原样透传，返回时由子设备页带回本页。
+  const deviceListContext = pickDeviceListContext(location.state);
 
   const [loading, setLoading] = useState(false);
   const [device, setDevice] = useState<Device | null>(null);
@@ -476,7 +484,14 @@ const DeviceDetail: React.FC = () => {
         description={device.name ? `${device.name}（${device.id}）` : `设备ID：${device.id}`}
         actions={
           <Space>
-            <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/devices')}>返回列表</Button>
+            {/* 返回列表：回到本次导航携带的完整列表地址（含页码/筛选 query）；
+                没有该地址（地址栏直接打开、外部链接）→ 普通列表首页。 */}
+            <Button
+              icon={<ArrowLeftOutlined />}
+              onClick={() => navigate(resolveDeviceDetailBackUrl(location.state))}
+            >
+              返回列表
+            </Button>
             <Button icon={<ReloadOutlined />} onClick={handleRefresh} loading={loading}>刷新</Button>
           </Space>
         }
@@ -589,7 +604,11 @@ const DeviceDetail: React.FC = () => {
                     size="small"
                     onClick={(e) => {
                       e.stopPropagation();
-                      navigate(`/devices/${encodeURIComponent(device.id)}/sub/${encodeURIComponent(r.devId)}`);
+                      navigate(`/devices/${encodeURIComponent(device.id)}/sub/${encodeURIComponent(r.devId)}`, {
+                        // 显式透传列表来源：子设备页返回本页时原样带回，
+                        // 多级导航中 fromList 不会丢。
+                        state: deviceListContext ?? undefined,
+                      });
                     }}
                   >
                     查看详情
@@ -603,7 +622,8 @@ const DeviceDetail: React.FC = () => {
             pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
             onRow={(record) => ({
               onClick: () => navigate(
-                `/devices/${encodeURIComponent(device.id)}/sub/${encodeURIComponent(record.devId)}`
+                `/devices/${encodeURIComponent(device.id)}/sub/${encodeURIComponent(record.devId)}`,
+                { state: deviceListContext ?? undefined }
               ),
               style: { cursor: 'pointer' },
             })}

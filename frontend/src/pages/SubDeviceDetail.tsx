@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Alert, Button, Card, Descriptions, Select, Space, Spin, Tabs,
 } from 'antd';
@@ -15,6 +15,7 @@ import HistoryChart, { HistoryMeter } from '../components/HistoryChart';
 import SubDeviceRealtimePanel from '../components/SubDeviceRealtimePanel';
 import SubDeviceAlarmPanel from '../components/SubDeviceAlarmPanel';
 import PageContainer from '../components/PageContainer';
+import { pickDeviceListContext } from '../utils/deviceListState';
 
 /** 三个 Tab 的合法 key */
 const TAB_KEYS = ['realtime', 'history', 'alarms'] as const;
@@ -45,6 +46,13 @@ interface InnerProps {
  */
 const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
   const navigate = useNavigate();
+  const location = useLocation();
+  /**
+   * 列表来源上下文（fromList / deviceListVisit）。
+   * 本页只是「设备详情 → 子设备详情」的过路页：不把它当作最终列表地址，
+   * 也不消费它 —— 只在下钻/返回网关详情时原样透传，最终由网关详情页返回列表。
+   */
+  const deviceListContext = pickDeviceListContext(location.state);
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
   const tab = normalizeTab(rawTab);
@@ -118,12 +126,18 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
 
   // Tab 状态写入 URL：直接打开子设备页时补上默认 tab=realtime，
   // 保证刷新/复制链接后仍能恢复到同一个 Tab。
+  // 注意必须显式带回 state：react-router 的 setSearchParams 内部是
+  // navigate("?...", options)，不传 state 就会把当前 location.state 清空，
+  // 列表来源上下文会在这一跳丢失。
   useEffect(() => {
     if (rawTab === tab) return;
     const next = new URLSearchParams(searchParams);
     next.set('tab', tab);
-    setSearchParams(next, { replace: true });
-  }, [rawTab, tab, searchParams, setSearchParams]);
+    setSearchParams(next, {
+      replace: true,
+      state: deviceListContext ?? undefined,
+    });
+  }, [rawTab, tab, searchParams, setSearchParams, deviceListContext]);
 
   /** 仅刷新子设备通信状态（SSE 重连 / 页面恢复前台时补拉，不重载整页） */
   const refreshCommStatus = useCallback(async () => {
@@ -224,14 +238,22 @@ const SubDeviceDetailInner: React.FC<InnerProps> = ({ deviceId, devId }) => {
   const handleTabChange = (key: string) => {
     const next = new URLSearchParams(searchParams);
     next.set('tab', key);
-    setSearchParams(next);
+    // 同补 tab 的 effect：写 URL 时必须带回列表来源上下文
+    setSearchParams(next, { state: deviceListContext ?? undefined });
   };
 
   const handleSwitchSubDevice = (nextDevId: string) => {
-    navigate(`/devices/${encodeURIComponent(deviceId)}/sub/${encodeURIComponent(nextDevId)}?tab=${tab}`);
+    navigate(`/devices/${encodeURIComponent(deviceId)}/sub/${encodeURIComponent(nextDevId)}?tab=${tab}`, {
+      // 切换子设备仍停留在子设备页，列表来源上下文继续透传
+      state: deviceListContext ?? undefined,
+    });
   };
 
-  const backToList = () => navigate(`/devices/${encodeURIComponent(deviceId)}`);
+  // 「返回子设备列表」回到网关详情页，并把列表来源原样带回，
+  // 这样网关详情页再点「返回列表」仍能回到最初的列表位置。
+  const backToList = () => navigate(`/devices/${encodeURIComponent(deviceId)}`, {
+    state: deviceListContext ?? undefined,
+  });
 
   if (loading && !device) {
     return (
