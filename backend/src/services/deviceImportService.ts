@@ -702,29 +702,33 @@ export async function confirmImport(
   }
 
   // === 单事务写入：全部成功才 COMMIT，任一行失败整体 ROLLBACK ===
-  const importedIds: string[] = [];
-  await database.run('BEGIN TRANSACTION');
+  // importedIds 只在事务**成功后**赋值：回滚时数组保持为空，
+  // 避免"已回滚但列表仍含本次 ID"的误导。
+  let importedIds: string[] = [];
   try {
-    for (const d of accepted) {
-      // 复用既有创建逻辑（含 MQTT 遗留凭据生成、默认离线/未激活状态），
-      // 再补导入独有的字段 —— 不另写一套设备创建逻辑。
-      await DeviceService.createDevice(
-        d.id, '', d.name ?? undefined, d.imei ?? undefined, d.iccid ?? undefined,
-        d.manufacturer ?? undefined, d.terminalType ?? undefined, undefined, undefined,
-        d.tenantId,
-      );
+    importedIds = await database.transaction(async () => {
+      const ids: string[] = [];
+      for (const d of accepted) {
+        // 复用既有创建逻辑（含 MQTT 遗留凭据生成、默认离线/未激活状态），
+        // 再补导入独有的字段 —— 不另写一套设备创建逻辑。
+        // createDevice 内部无事务，可安全地在事务上下文中调用。
+        await DeviceService.createDevice(
+          d.id, '', d.name ?? undefined, d.imei ?? undefined, d.iccid ?? undefined,
+          d.manufacturer ?? undefined, d.terminalType ?? undefined, undefined, undefined,
+          d.tenantId,
+        );
 
-      await database.run(
-        `UPDATE devices
-            SET site_id = ?, device_sn = ?, moduleType = ?, protocol_type = ?
-          WHERE id = ?`,
-        [d.siteId, d.deviceSn, d.moduleType, d.protocolType, d.id]
-      );
-      importedIds.push(d.id);
-    }
-    await database.run('COMMIT');
+        await database.run(
+          `UPDATE devices
+              SET site_id = ?, device_sn = ?, moduleType = ?, protocol_type = ?
+            WHERE id = ?`,
+          [d.siteId, d.deviceSn, d.moduleType, d.protocolType, d.id]
+        );
+        ids.push(d.id);
+      }
+      return ids;
+    }, 'deviceImport');
   } catch (err: any) {
-    await database.run('ROLLBACK').catch(() => undefined);
     console.error('[设备导入] 写入失败，已回滚全部行:', err);
     throw new ImportError(
       `导入失败，本次未写入任何设备（已回滚）：${err?.message || err}`

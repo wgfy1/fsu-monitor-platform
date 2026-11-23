@@ -1,5 +1,6 @@
 import sqlite3 from 'sqlite3';
 import path from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { generateMqttPassword } from '../utils/mqttCredentials';
 
 /**
@@ -9,12 +10,80 @@ const DB_CONFIG = {
   path: process.env.DB_PATH || './data/fsu.db'
 };
 
+/** 初始化状态：只有 ready 允许业务数据库操作 */
+type InitState = 'pending' | 'ready' | 'failed';
+
+/** 连接生命周期状态 */
+type DbState = 'open' | 'closing' | 'closed' | 'broken';
+
+/** 事务上下文（AsyncLocalStorage 存储值） */
+interface TxContext {
+  kind: 'transaction';
+  /** 唯一事务标识（日志排查用） */
+  id: string;
+  /** 业务标签 */
+  label: string;
+  /** 是否仍然有效；事务结束（无论成败）立即置 false */
+  active: boolean;
+  startedAt: number;
+  /** 本事务内已执行的 SQL 条数（诊断） */
+  ops: number;
+}
+
+/** 迁移上下文：绕过业务队列与 ready 检查，但**不绕过**连接状态检查 */
+interface MigrationContext {
+  kind: 'migration';
+  active: boolean;
+}
+
+type DbContext = TxContext | MigrationContext;
+
 /**
  * 数据库类
  */
 export class Database {
   private static instance: Database;
   private db: sqlite3.Database;
+
+  // ===== 统一调度核心 =====
+
+  /** AsyncLocalStorage：区分「事务内 / 迁移内 / 事务外」三种调用来源 */
+  private ctx = new AsyncLocalStorage<DbContext>();
+
+  /** 全局操作队列：事务之外的 SQL 与事务本身按入队顺序串行执行 */
+  private opQueue: Promise<unknown> = Promise.resolve();
+
+  /** 初始化状态：仅 ready 允许业务数据库操作 */
+  private initState: InitState = 'pending';
+  /** 初始化失败时保留的原始错误（便于排查） */
+  private initError: unknown = null;
+
+  /** 连接生命周期状态 */
+  private state: DbState = 'open';
+  /** close 的幂等 Promise */
+  private closePromise: Promise<void> | null = null;
+
+  /** 事务自增序号（仅用于日志标识） */
+  private txSeq = 0;
+
+  /**
+   * 最近一次观测到的队列深度 / 最长等待（性能记录，供诊断）
+   * 不参与调度逻辑，只做统计。
+   */
+  private stats = {
+    queued: 0,
+    maxQueued: 0,
+    maxQueueWaitMs: 0,
+    maxTxMs: 0,
+  };
+
+  /**
+   * 慢事务日志阈值（毫秒）。
+   * 超过该值的事务会输出一行 `[DB][慢事务]` 日志（只含 label/id/ops/耗时，
+   * 不含任何 SQL 或参数）。可用环境变量覆盖，便于按环境调整。
+   */
+  private readonly slowTxThresholdMs =
+    Number(process.env.DB_SLOW_TX_MS) > 0 ? Number(process.env.DB_SLOW_TX_MS) : 500;
 
   private constructor() {
     const fs = require('fs');
@@ -31,32 +100,45 @@ export class Database {
       console.log('SQLite数据库已连接:', DB_CONFIG.path);
     });
 
-    this.initTables();
-    // 索引必须在迁移（ALTER TABLE 补列）完成后创建：
-    // tenant_id 等新列在存量库上由 migrateColumns 添加，先建索引会因列不存在而失败。
+    // 初始化链改为**显式 Promise 顺序**，不再依赖 sqlite3 的全局 serialize 模式：
+    //   建表 → 数据迁移 → 创建索引 → ready
+    // 任一环节失败 → initState='failed' + 保留原始错误 → 业务数据库操作全部拒绝。
     //
-    // 迁移链是**串行**的：migrateColumns 失败即中断，后续 migrateToFormalTenants /
-    // dropLegacyWorkOrderTable / dropUsersNameColumn / createIndexes 都不会执行
-    // （不会"前面失败后面继续跑"）。
-    //
-    // dropUsersNameColumn 必须排在 createIndexes 之前：它通过重建表实现，
-    // 表被重建后其上的索引会一并消失，需由 createIndexes 在最后统一补齐。
-    const migration = this.migrateColumns()
-      .then(() => this.migrateToFormalTenants())
-      .then(() => this.dropLegacyWorkOrderTable())
-      .then(() => this.dropUsersNameColumn())
-      .then(() => this.addAlarmProtocolColumns())
-      .then(() => this.createFsuDataHistoryTable())
-      // device_data 最终退出：必须在 createIndexes 之前（否则会为已删表建索引）
-      .then(() => this.dropLegacyDeviceData())
-      // devices 历史列退出：同样必须在 createIndexes 之前（重建/删除列会影响索引）
-      .then(() => this.dropLegacyDeviceColumns())
-      .then(() => this.createIndexes());
+    // 迁移内部通过 migration context 绕过「业务队列 + ready 检查」，
+    // 避免 this.run 等待 ready 造成自死锁。
+    const migCtx: MigrationContext = { kind: 'migration', active: true };
+    const migration = this.ctx.run(migCtx, async () => {
+      await this.initTablesAsync();
+      await this.migrateColumns();
+      await this.migrateToFormalTenants();
+      await this.dropLegacyWorkOrderTable();
+      await this.dropUsersNameColumn();
+      await this.addAlarmProtocolColumns();
+      await this.createFsuDataHistoryTable();
+      await this.dropLegacyDeviceData();
+      await this.dropLegacyDeviceColumns();
+      await this.createIndexesAsync();
+    });
 
-    // 先挂一个空 catch：避免调用方 attach handler 之前触发 unhandledRejection 告警。
+    this.ready = migration
+      .then(() => {
+        this.initState = 'ready';
+      })
+      .catch((err) => {
+        // 初始化失败：保留原始错误，业务操作全部拒绝。
+        // finally 不得把 failed 改成可用状态。
+        this.initState = 'failed';
+        this.initError = err;
+        throw err;
+      })
+      .finally(() => {
+        // 迁移上下文在链结束后失效：遗留异步任务不得再绕过业务队列。
+        migCtx.active = false;
+      });
+
+    // 先挂空 catch，避免调用方 attach handler 前触发 unhandledRejection；
     // ready 本身仍会 reject，由启动入口 await 并 fail-fast。
-    migration.catch(() => undefined);
-    this.ready = migration;
+    this.ready.catch(() => undefined);
   }
 
   /**
@@ -75,14 +157,36 @@ export class Database {
     return Database.instance;
   }
 
-  getConnection(): sqlite3.Database {
-    return this.db;
+  /**
+   * ⛔ 已废弃：直接暴露底层连接会绕过统一调度（事务串行化 / 失效上下文拒绝 / fail-fast）。
+   *
+   * 所有数据库访问必须通过 `run` / `query` / `get` / `transaction`。
+   * 保留该方法仅为在有人误用时**立即报错**，而不是静默绕过调度器。
+   */
+  getConnection(): never {
+    throw new Error(
+      '[DB] getConnection() 已废弃：直接访问连接会绕过统一事务调度。' +
+      '请改用 database.run/query/get/transaction。'
+    );
   }
 
-  private initTables(): void {
-    this.db.serialize(() => {
+  private async initTablesAsync(): Promise<void> {
+    const run = (sql: string, label: string): Promise<void> =>
+      new Promise((resolve, reject) => {
+        this.db.run(sql, (err) => {
+          if (err) {
+            console.error(`创建${label}失败:`, err.message);
+            reject(new Error(`创建${label}失败: ${err.message}`));
+          } else {
+            console.log(`${label}创建/已存在`);
+            resolve();
+          }
+        });
+      });
+
+    {
       // 设备信息表（包含新列，CREATE OR REPLACE 不会影响已有表）
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS devices (
           id TEXT PRIMARY KEY,
           product_id TEXT NOT NULL,
@@ -115,13 +219,10 @@ export class Database {
           -- 最后心跳时间（厂家协议 heartbeat，仅证明设备在线；last_seen 仅由数据上报更新）
           last_heartbeat INTEGER
         )
-      `, (err) => {
-        if (err) console.error('创建设备表失败:', err.message);
-        else console.log('设备表创建/已存在');
-      });
+      `, '设备表');
 
       // 告警记录表
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS alarms (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           device_id TEXT NOT NULL,
@@ -142,26 +243,20 @@ export class Database {
           is_history INTEGER,
           FOREIGN KEY (device_id) REFERENCES devices (id)
         )
-      `, (err) => {
-        if (err) console.error('创建告警表失败:', err.message);
-        else console.log('告警表创建/已存在');
-      });
+      `, '告警表');
 
       // 厂家电表字典表（gw/v1/uploadDevInfo 上传的 meterId→meterName/meterType 定义）
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS device_meters (
           device_id TEXT PRIMARY KEY,
           meters_json TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         )
-      `, (err) => {
-        if (err) console.error('创建电表字典表失败:', err.message);
-        else console.log('电表字典表创建/已存在');
-      });
+      `, '电表字典表');
 
       // 用户账号表（多角色账号管理）
       // username 不区分大小写（UNIQUE COLLATE NOCASE），密码仅存 bcrypt 哈希
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS users (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -174,14 +269,11 @@ export class Database {
           last_login_at INTEGER,
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
-      `, (err) => {
-        if (err) console.error('创建用户表失败:', err.message);
-        else console.log('用户表创建/已存在');
-      });
+      `, '用户表');
 
       // 站点表（租户 → 站点 → 设备）
       // 站点状态不作为列存储：由关联设备与告警实时计算（避免维护一份与设备脱节的假状态）
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS sites (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           -- 站点编号（系统生成，全局唯一，如 SITE-0001）
@@ -203,14 +295,11 @@ export class Database {
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
           updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
-      `, (err) => {
-        if (err) console.error('创建站点表失败:', err.message);
-        else console.log('站点表创建/已存在');
-      });
+      `, '站点表');
 
       // 租户级告警推送配置（与平台级 alarm_notify_config 同结构）
       // 平台管理员用 alarm_notify_config(id=1)；租户账号用本表，一租户一行，互不可见
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS tenant_notify_config (
           tenant_id TEXT PRIMARY KEY,
           enabled INTEGER NOT NULL DEFAULT 0,
@@ -222,13 +311,10 @@ export class Database {
           dedupe_minutes INTEGER NOT NULL DEFAULT 30,
           updated_at INTEGER NOT NULL
         )
-      `, (err) => {
-        if (err) console.error('创建租户推送配置表失败:', err.message);
-        else console.log('租户推送配置表创建/已存在');
-      });
+      `, '租户推送配置表');
 
       // 告警推送配置表（单行: id 恒为 1，整体 upsert；钉钉群机器人 + 短信通道(短信暂预留)）
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS alarm_notify_config (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           enabled INTEGER NOT NULL DEFAULT 0,
@@ -240,13 +326,10 @@ export class Database {
           dedupe_minutes INTEGER NOT NULL DEFAULT 30,
           updated_at INTEGER NOT NULL
         )
-      `, (err) => {
-        if (err) console.error('创建告警推送配置表失败:', err.message);
-        else console.log('告警推送配置表创建/已存在');
-      });
+      `, '告警推送配置表');
 
       // 告警推送记录表（每次真实发送尝试留痕：成败/原因/目标脱敏）
-      this.db.run(`
+      await run(`
         CREATE TABLE IF NOT EXISTS alarm_push_logs (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           alarm_id INTEGER,
@@ -261,11 +344,8 @@ export class Database {
           detail TEXT,
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
-      `, (err) => {
-        if (err) console.error('创建告警推送记录表失败:', err.message);
-        else console.log('告警推送记录表创建/已存在');
-      });
-    });
+      `, '告警推送记录表');
+    }
   }
 
   /**
@@ -828,85 +908,81 @@ export class Database {
     );
   }
 
-  private createIndexes(): void {
-    this.db.run(`
+  private async createIndexesAsync(): Promise<void> {
+    const run = (sql: string, label: string): Promise<void> =>
+      new Promise((resolve, reject) => {
+        this.db.run(sql, (err) => {
+          if (err) {
+            console.error(`${label}失败:`, err.message);
+            reject(new Error(`${label}失败: ${err.message}`));
+          } else {
+            resolve();
+          }
+        });
+      });
+
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_devices_tenant_id
       ON devices(tenant_id)
-    `, (err) => {
-      if (err) console.error('设备tenant_id索引失败:', err.message);
-    });
+    `, '设备tenant_id索引');
 
     // 设备按站点筛选（列表"未分配/各站点"过滤）与站点删除时解绑
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_devices_site_id
       ON devices(site_id)
-    `, (err) => {
-      if (err) console.error('设备site_id索引失败:', err.message);
-    });
+    `, '设备site_id索引');
 
     // 站点按租户隔离查询
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_sites_tenant_id
       ON sites(tenant_id)
-    `, (err) => {
-      if (err) console.error('站点tenant_id索引失败:', err.message);
-    });
+    `, '站点tenant_id索引');
 
     // 推送记录按租户查询
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarm_push_logs_tenant
       ON alarm_push_logs(tenant_id)
-    `, (err) => {
-      if (err) console.error('推送记录tenant索引失败:', err.message);
-    });
+    `, '推送记录tenant索引');
 
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarms_device_id
       ON alarms(device_id)
-    `, (err) => {
-      if (err) console.error('告警device_id索引失败:', err.message);
-    });
+    `, '告警device_id索引');
 
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarms_resolved
       ON alarms(resolved)
-    `, (err) => {
-      if (err) console.error('告警resolved索引失败:', err.message);
-    });
+    `, '告警resolved索引');
 
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarms_created_at
       ON alarms(created_at DESC)
-    `, (err) => {
-      if (err) console.error('告警created_at索引失败:', err.message);
-    });
+    `, '告警created_at索引');
 
     // 推送去重按 device_id+type 查最近成功记录，列表按时间倒序
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarm_push_logs_device_type
       ON alarm_push_logs(device_id, type)
-    `, (err) => {
-      if (err) console.error('推送记录device_type索引失败:', err.message);
-    });
+    `, '推送记录device_type索引');
 
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarm_push_logs_created_at
       ON alarm_push_logs(created_at DESC)
-    `, (err) => {
-      if (err) console.error('推送记录created_at索引失败:', err.message);
-    });
+    `, '推送记录created_at索引');
 
     // 厂家协议告警按 (device_id, serial_no) 做去重/关联查询，建索引避免全表扫描。
     // 该索引在 addAlarmProtocolColumns() 之后创建（列必须先存在）。
-    this.db.run(`
+    await run(`
       CREATE INDEX IF NOT EXISTS idx_alarms_device_serial
       ON alarms(device_id, serial_no)
-    `, (err) => {
-      if (err) console.error('告警serial_no索引失败:', err.message);
-    });
+    `, '告警serial_no索引');
   }
 
-  query(sql: string, params: any[] = []): Promise<any[]> {
+  // ============================================================
+  // 底层直通实现（不排队、不检查上下文）—— 仅供 _dispatch 与迁移调用
+  // ============================================================
+
+  private _query(sql: string, params: any[]): Promise<any[]> {
     return new Promise((resolve, reject) => {
       this.db.all(sql, params, (err, rows) => {
         if (err) reject(err);
@@ -915,7 +991,7 @@ export class Database {
     });
   }
 
-  get(sql: string, params: any[] = []): Promise<any> {
+  private _get(sql: string, params: any[]): Promise<any> {
     return new Promise((resolve, reject) => {
       this.db.get(sql, params, (err, row) => {
         if (err) reject(err);
@@ -924,7 +1000,7 @@ export class Database {
     });
   }
 
-  run(sql: string, params: any[] = []): Promise<sqlite3.RunResult> {
+  private _run(sql: string, params: any[]): Promise<sqlite3.RunResult> {
     return new Promise((resolve, reject) => {
       this.db.run(sql, params, function (err) {
         if (err) reject(err);
@@ -933,16 +1009,351 @@ export class Database {
     });
   }
 
-  close(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.db.close((err) => {
-        if (err) reject(err);
-        else {
-          console.log('数据库连接已关闭');
-          resolve();
+  // ============================================================
+  // 状态 / 上下文 / 队列
+  // ============================================================
+
+  /** 连接生命周期检查（迁移上下文同样受限，不可绕过） */
+  private assertConnUsable(): void {
+    if (this.state === 'closed') {
+      throw new Error('[DB] 数据库连接已关闭，拒绝执行数据库操作');
+    }
+    if (this.state === 'closing') {
+      throw new Error('[DB] 数据库正在关闭，拒绝接受新的数据库操作');
+    }
+    if (this.state === 'broken') {
+      throw new Error('[DB] 数据库连接处于不可恢复状态（ROLLBACK 失败），需重启服务');
+    }
+  }
+
+  /** 业务可用性检查：连接状态 + 初始化状态 */
+  private assertBusinessUsable(): void {
+    this.assertConnUsable();
+    if (this.initState === 'failed') {
+      const detail = (this.initError as any)?.message || String(this.initError ?? '');
+      throw new Error(`[DB] 数据库初始化失败，拒绝业务操作${detail ? `：${detail}` : ''}`);
+    }
+    if (this.initState === 'pending') {
+      throw new Error('[DB] 数据库尚未初始化完成（database.ready 未 resolve），拒绝业务操作');
+    }
+  }
+
+  private currentCtx(): DbContext | undefined {
+    return this.ctx.getStore();
+  }
+
+  /** 事务上下文且仍然有效 */
+  private activeTx(): TxContext | null {
+    const c = this.currentCtx();
+    return c && c.kind === 'transaction' && c.active ? c : null;
+  }
+
+  /** 迁移上下文且仍然有效 */
+  private activeMigration(): MigrationContext | null {
+    const c = this.currentCtx();
+    return c && c.kind === 'migration' && c.active ? c : null;
+  }
+
+  /** 失效上下文（事务/迁移已结束）→ 拒绝，绝不重新入队 */
+  private assertNoStaleContext(sql: string): void {
+    const c = this.currentCtx();
+    if (c && !c.active) {
+      const kind = c.kind === 'transaction' ? `事务 id=${c.id} label=${c.label}` : '迁移';
+      throw new Error(
+        `[DB] ${kind} 已结束，但仍有异步任务尝试执行数据库操作：` +
+        `"${String(sql).slice(0, 80)}"。事务内不得创建未 await 的数据库调用。`
+      );
+    }
+  }
+
+  /**
+   * 统一分派：判断本次调用属于「迁移内 / 事务内 / 事务外」。
+   *
+   * - 迁移内：绕过业务队列与 ready 检查，但仍检查连接状态
+   * - 事务内：直通（不排队）
+   * - 事务外：入队，执行前再次检查连接与可用性
+   * - 失效上下文：拒绝（**以 rejected Promise 形式**，不得同步抛错）
+   *
+   * ⚠️ 必须是 `async`：内部所有检查（含 assertNoStaleContext）抛出的同步异常
+   * 会被自动转换为 rejected Promise，保证 run/query/get 的调用方
+   * 无论用 `await`/try-catch 还是 `.catch()` 都能捕获，
+   * 不会因遗留异步任务触发未捕获异常而打崩 Node 进程。
+   */
+  private async dispatch<T>(sql: string, op: () => Promise<T>): Promise<T> {
+    if (this.activeMigration()) {
+      this.assertConnUsable();            // 迁移不可绕过连接状态
+      return op();
+    }
+
+    const tx = this.activeTx();
+    if (tx) {
+      tx.ops += 1;
+      return op();
+    }
+
+    // 失效上下文 → 拒绝（不得重新入队）
+    this.assertNoStaleContext(sql);
+    // 业务上下文：检查连接 + 初始化状态
+    this.assertBusinessUsable();
+
+    return this.enqueue(() => op());
+  }
+
+  /**
+   * 全局串行队列
+   *
+   * 任务执行前**再次**检查状态 —— 覆盖「排队期间进入 closed/broken
+   * 或初始化失败」的竞态。
+   *
+   * 关键：**close 之前已接受的任务必须允许执行完毕**。
+   * 入队时记录 `acceptedBeforeClosing`，执行时：
+   *   - close 前已接受 → 只检查 closed / broken / 初始化状态，**不检查 closing**
+   *   - close 后新入队（理论不可达，调用方已在 dispatch 拦截）→ 完整检查
+   * 队列串行语义不变：所有任务仍按入队顺序依次执行。
+   *
+   * 注意：close 自己不入此检查（见 close 实现）。
+   */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    // ★ 入队时快照：本次任务是否在 close 之前被接受
+    const acceptedBeforeClosing = this.state === 'open';
+
+    this.stats.queued += 1;
+    if (this.stats.queued > this.stats.maxQueued) this.stats.maxQueued = this.stats.queued;
+    const queuedAt = Date.now();
+
+    const guarded = async (): Promise<T> => {
+      this.stats.queued -= 1;
+      const waited = Date.now() - queuedAt;
+      if (waited > this.stats.maxQueueWaitMs) this.stats.maxQueueWaitMs = waited;
+
+      if (acceptedBeforeClosing) {
+        // close 前已接受：closing 不阻止执行，但 broken/closed/初始化失败仍然拒绝
+        this.assertStateForAcceptedTask();
+      } else {
+        // close 后新任务：（正常路径已在 dispatch 拦截，这里兜底）
+        this.assertBusinessUsable();
+      }
+      return task();
+    };
+
+    const next = this.opQueue.then(guarded, guarded);
+    this.opQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /**
+   * 对「close 之前已接受」的任务做执行前检查。
+   *
+   * 与 assertBusinessUsable 的唯一区别：**不拒绝 closing**（关闭是后发生的，
+   * 不能追溯性作废已接受的工作），但仍拒绝 closed / broken / 初始化未就绪。
+   */
+  private assertStateForAcceptedTask(): void {
+    if (this.state === 'closed') {
+      throw new Error('[DB] 数据库连接已关闭，拒绝执行数据库操作');
+    }
+    if (this.state === 'broken') {
+      throw new Error('[DB] 数据库连接处于不可恢复状态（ROLLBACK 失败），需重启服务');
+    }
+    if (this.initState === 'failed') {
+      const detail = (this.initError as any)?.message || String(this.initError ?? '');
+      throw new Error(`[DB] 数据库初始化失败，拒绝业务操作${detail ? `：${detail}` : ''}`);
+    }
+    if (this.initState === 'pending') {
+      throw new Error('[DB] 数据库尚未初始化完成（database.ready 未 resolve），拒绝业务操作');
+    }
+  }
+
+  // ============================================================
+  // 公开数据库操作（签名与返回值保持不变）
+  // ============================================================
+
+  query(sql: string, params: any[] = []): Promise<any[]> {
+    return this.dispatch(sql, () => this._query(sql, params));
+  }
+
+  get(sql: string, params: any[] = []): Promise<any> {
+    return this.dispatch(sql, () => this._get(sql, params));
+  }
+
+  run(sql: string, params: any[] = []): Promise<sqlite3.RunResult> {
+    return this.dispatch(sql, () => this._run(sql, params));
+  }
+
+  // ============================================================
+  // 事务
+  // ============================================================
+
+  /**
+   * 在全局队列中独占执行一个事务
+   *
+   * 锁覆盖完整生命周期：BEGIN → callback 全部 SQL → COMMIT / ROLLBACK。
+   * 事务内的 run/query/get 通过 AsyncLocalStorage 直通，不会再次入队（无死锁）。
+   *
+   * 错误处理：
+   *   - BEGIN 失败        → 不回滚（此时没有活动事务），原样抛出
+   *   - callback 失败     → 回滚后抛出原始错误
+   *   - COMMIT 失败       → 事务仍处于打开状态（SQLite 语义），必须回滚后抛出
+   *   - ROLLBACK 失败     → 连接标记 broken，同时记录原始错误与回滚错误
+   */
+  async transaction<T>(fn: () => Promise<T>, label = 'transaction'): Promise<T> {
+    if (this.activeMigration()) {
+      throw new Error(`[DB][${label}] 迁移期间禁止开启业务事务`);
+    }
+    if (this.activeTx()) {
+      const parent = this.activeTx()!;
+      throw new Error(
+        `[DB][${label}] 禁止嵌套事务：当前已在事务 id=${parent.id} label=${parent.label} 内`
+      );
+    }
+    this.assertNoStaleContext(`transaction(${label})`);
+    this.assertBusinessUsable();
+
+    return this.enqueue(async () => {
+      // 排队期间状态可能变化，BEGIN 前再次确认
+      this.assertBusinessUsable();
+
+      const tx: TxContext = {
+        kind: 'transaction',
+        id: `tx-${++this.txSeq}`,
+        label,
+        active: true,
+        startedAt: Date.now(),
+        ops: 0,
+      };
+
+      // 整个事务（成功或失败）都统计实际耗时并输出慢事务日志。
+      // 不输出任何 SQL / 参数，避免泄露业务数据。
+      let txSettled = false;
+      const recordTxDuration = (outcome: string): void => {
+        if (txSettled) return;
+        txSettled = true;
+        const ms = Date.now() - tx.startedAt;
+        if (ms > this.stats.maxTxMs) this.stats.maxTxMs = ms;
+        if (ms >= this.slowTxThresholdMs) {
+          console.warn(
+            `[DB][慢事务] label=${tx.label} id=${tx.id} ops=${tx.ops} ` +
+            `耗时=${ms}ms 结果=${outcome}`
+          );
         }
-      });
+      };
+
+      // ---- BEGIN ----
+      try {
+        await this._run('BEGIN TRANSACTION', []);
+      } catch (beginErr: any) {
+        tx.active = false;
+        recordTxDuration('begin_failed');
+        console.error(
+          `[DB][${label}] BEGIN 失败（不执行 ROLLBACK，因为事务未开始） id=${tx.id}:`,
+          beginErr?.message || beginErr
+        );
+        throw beginErr;
+      }
+
+      // ---- callback ----
+      let result: T;
+      try {
+        result = await this.ctx.run(tx, () => fn());
+      } catch (fnErr: any) {
+        tx.active = false;
+        recordTxDuration('callback_failed');
+        await this.rollbackOrBreak(tx, fnErr, 'callback');
+        throw fnErr;
+      }
+
+      // ---- COMMIT ----
+      try {
+        await this._run('COMMIT', []);
+        tx.active = false;
+        recordTxDuration('committed');
+        return result;
+      } catch (commitErr: any) {
+        tx.active = false;
+        recordTxDuration('commit_failed');
+        console.error(
+          `[DB][${label}] COMMIT 失败（事务仍打开，尝试回滚） id=${tx.id} ops=${tx.ops}:`,
+          commitErr?.message || commitErr
+        );
+        await this.rollbackOrBreak(tx, commitErr, 'commit');
+        throw commitErr;
+      }
     });
+  }
+
+  /**
+   * 尝试 ROLLBACK；失败则把连接标记为 broken（fail-fast）。
+   *
+   * 必须同时保留原始错误与回滚错误，绝不静默吞掉。
+   * 注意：不宣称「COMMIT 失败 = 数据未提交」—— 最终状态以回滚结果为准。
+   */
+  private async rollbackOrBreak(tx: TxContext, originalErr: unknown, phase: string): Promise<void> {
+    try {
+      await this._run('ROLLBACK', []);
+    } catch (rollbackErr: any) {
+      this.state = 'broken';
+      console.error(
+        `[DB][${tx.label}] ROLLBACK 失败，连接已标记不可用（需重启服务）\n` +
+        `  阶段     : ${phase}\n` +
+        `  事务     : id=${tx.id} ops=${tx.ops} 耗时=${Date.now() - tx.startedAt}ms\n` +
+        `  原始错误 : ${(originalErr as any)?.message || originalErr}\n` +
+        `  回滚错误 : ${rollbackErr?.message || rollbackErr}`
+      );
+    }
+  }
+
+  // ============================================================
+  // 关闭
+  // ============================================================
+
+  /**
+   * 关闭连接
+   *
+   * - 幂等：closed/closing 时返回同一个 Promise
+   * - 排队屏障：排在所有**已接受**的操作之后
+   * - 调用后拒绝新操作（state='closing'）
+   * - broken 状态仍允许关闭（跳过业务健康检查）
+   * - 事务内部禁止调用（否则会等待自己而死锁）
+   */
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+
+    if (this.activeTx()) {
+      throw new Error('[DB] 禁止在事务内部关闭数据库连接（会死锁）');
+    }
+    if (this.activeMigration()) {
+      throw new Error('[DB] 禁止在迁移过程中关闭数据库连接');
+    }
+
+    this.state = 'closing';
+
+    const doClose = (): Promise<void> =>
+      new Promise((resolve, reject) => {
+        this.db.close((err) => {
+          if (err) {
+            this.state = 'broken';
+            reject(err);
+          } else {
+            this.state = 'closed';
+            console.log('数据库连接已关闭');
+            resolve();
+          }
+        });
+      });
+
+    // 注意：这里**不**调用 assertBusinessUsable —— close 不受 broken/ready 阻挡，
+    // 但排在队列末尾，保证之前已接受的任务先执行完。
+    const next = this.opQueue.then(doClose, doClose);
+    this.opQueue = next.then(() => undefined, () => undefined);
+    this.closePromise = next;
+    return next;
+  }
+
+  /** 调度统计快照（诊断 / 测试用；不参与调度逻辑） */
+  getStats(): {
+    initState: InitState; state: DbState;
+    queued: number; maxQueued: number; maxQueueWaitMs: number; maxTxMs: number;
+  } {
+    return { initState: this.initState, state: this.state, ...this.stats };
   }
 }
 

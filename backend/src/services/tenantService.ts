@@ -15,16 +15,8 @@ export class TenantService {
   /**
    * 在同一连接上执行事务：任一步失败即整体回滚
    */
-  private static async inTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    await database.run('BEGIN TRANSACTION');
-    try {
-      const result = await fn();
-      await database.run('COMMIT');
-      return result;
-    } catch (err) {
-      await database.run('ROLLBACK').catch(() => undefined);
-      throw err;
-    }
+  private static inTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    return database.transaction(fn, 'tenantService');
   }
 
   /** 生成下一个租户ID：T0001、T0002 …（正式租户标识，不再用名称字符串） */

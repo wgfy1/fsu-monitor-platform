@@ -47,8 +47,7 @@ export class DataService {
     const CHUNK = 200;
 
     try {
-      await database.run('BEGIN TRANSACTION');
-      try {
+      return await database.transaction(async () => {
         let inserted = 0;
         for (let i = 0; i < points.length; i += CHUNK) {
           const chunk = points.slice(i, i + CHUNK);
@@ -68,12 +67,8 @@ export class DataService {
           );
           inserted += r.changes || 0;
         }
-        await database.run('COMMIT');
         return inserted;
-      } catch (err) {
-        await database.run('ROLLBACK').catch(() => undefined);
-        throw err;
-      }
+      }, 'saveFsuHistory');
     } catch (error) {
       console.error('写入厂家 FSU 历史数据失败:', error);
       throw error;

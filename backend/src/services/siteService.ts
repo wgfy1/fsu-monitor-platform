@@ -326,26 +326,13 @@ export class SiteService {
       const existing = await SiteService.getSiteById(id, tenantId);
       if (!existing) return { ok: false, notFound: true };
 
-      const db = database.getConnection();
-      const unboundDevices: number = await new Promise((resolve, reject) => {
-        db.serialize(() => {
-          db.run('BEGIN TRANSACTION');
-          db.run('UPDATE devices SET site_id = NULL WHERE site_id = ?', [id], function (err) {
-            if (err) {
-              db.run('ROLLBACK');
-              return reject(err);
-            }
-            const changes = this.changes || 0;
-            db.run('DELETE FROM sites WHERE id = ?', [id], function (err2) {
-              if (err2) {
-                db.run('ROLLBACK');
-                return reject(err2);
-              }
-              db.run('COMMIT', (err3) => (err3 ? reject(err3) : resolve(changes)));
-            });
-          });
-        });
-      });
+      const unboundDevices = await database.transaction(async () => {
+        const unbound = await database.run(
+          'UPDATE devices SET site_id = NULL WHERE site_id = ?', [id]
+        );
+        await database.run('DELETE FROM sites WHERE id = ?', [id]);
+        return unbound.changes || 0;
+      }, 'deleteSite');
 
       console.log(`站点已删除: ID=${id}（设备保留，${unboundDevices} 台设备已解绑为未分配）`);
       return { ok: true, unboundDevices };

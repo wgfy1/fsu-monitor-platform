@@ -264,15 +264,10 @@ export class DeviceService {
    */
   static async deleteDevice(deviceId: string, tenantId?: string | null): Promise<boolean> {
     try {
-      await database.run('BEGIN TRANSACTION');
-      let deleted = false;
-      try {
-        deleted = await this.deleteDeviceRows(deviceId, tenantId);
-        await database.run('COMMIT');
-      } catch (err) {
-        await database.run('ROLLBACK').catch(() => undefined);
-        throw err;
-      }
+      const deleted = await database.transaction(
+        () => this.deleteDeviceRows(deviceId, tenantId),
+        'deleteDevice'
+      );
 
       if (deleted) {
         console.log(`设备删除成功: ${deviceId}`);
@@ -298,18 +293,14 @@ export class DeviceService {
    */
   static async deleteDevicesBatch(deviceIds: string[], tenantId?: string | null): Promise<{ deleted: number }> {
     try {
-      await database.run('BEGIN TRANSACTION');
-      let deleted = 0;
-      try {
+      const deleted = await database.transaction(async () => {
+        let n = 0;
         for (const deviceId of deviceIds) {
           const ok = await this.deleteDeviceRows(deviceId, tenantId);
-          if (ok) deleted++;
+          if (ok) n++;
         }
-        await database.run('COMMIT');
-      } catch (err) {
-        await database.run('ROLLBACK').catch(() => undefined);
-        throw err;
-      }
+        return n;
+      }, 'deleteDevicesBatch');
       console.log(`批量删除设备完成: 目标 ${deviceIds.length} 台，实际删除 ${deleted} 台`);
       return { deleted };
     } catch (error) {
@@ -349,8 +340,7 @@ export class DeviceService {
       const tenantChanged = currentTenant !== nextTenant;
       const hadSite = existing.site_id != null;
 
-      await database.run('BEGIN TRANSACTION');
-      try {
+      await database.transaction(async () => {
         if (tenantChanged) {
           await database.run(
             'UPDATE devices SET tenant_id = ?, site_id = NULL WHERE id = ?',
@@ -362,11 +352,7 @@ export class DeviceService {
             [nextTenant, deviceId]
           );
         }
-        await database.run('COMMIT');
-      } catch (err) {
-        await database.run('ROLLBACK').catch(() => undefined);
-        throw err;
-      }
+      }, 'setDeviceTenant');
 
       if (tenantChanged && hadSite) {
         console.log(
