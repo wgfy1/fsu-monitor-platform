@@ -155,6 +155,24 @@ export class EmbeddedBroker {
 
         const kind = EmbeddedBroker.isPlatformClient(client) ? '平台客户端' : '设备';
         console.log(`[MQTT] ✓ ${kind}认证通过: clientId=${client?.id || username}`);
+
+        // 认证通过后、aedes 关闭旧连接之前，先给旧连接打「已被接管」标记。
+        //
+        // 时机是确定的：新连接 CONNECT → authenticate（本函数）→ registerClient
+        // → close(旧连接) → emit('clientDisconnect', 旧) → emit('client', 新)。
+        // 因此在这里标记旧连接，早于任何断开事件，不依赖事件先后顺序。
+        //
+        // 为什么不能在 clientDisconnect 里同步比较"当前连接"：
+        // aedes 先 emit disconnect(旧) 再 emit client(新)，此刻 map 里仍是旧连接，
+        // 会把接管误判成真断开（G5m）；setImmediate 也不可靠（异步 unsubscribe
+        // 链路可跨多个 tick）。标记法没有时序假设。
+        const incomingId = client?.id ? String(client.id) : '';
+        if (incomingId) {
+          const current = this.gatewayConnections.get(incomingId);
+          if (current && current !== client) {
+            current.__fsuSuperseded = true;
+          }
+        }
         return callback(null, true);
       } catch (err: any) {
         console.error('[MQTT] 认证异常:', err);
@@ -204,9 +222,25 @@ export class EmbeddedBroker {
       const clientId = client?.id ? String(client.id) : '';
       if (!clientId || EmbeddedBroker.isPlatformClient(client)) return;
 
-      // 旧连接的断开事件：该 clientId 已被新连接接管 → 不得清除新连接的状态
+      // 旧连接的断开事件：该连接已被新连接接管 → 不得清除新连接的状态。
+      //
+      // 判断依据是 `authenticate` 里打的标记（新连接认证通过时，旧连接还没被
+      // aedes 关闭，那时才来得及标记），**不依赖事件先后顺序**。
+      //
+      // 为什么不能用"比较 gatewayConnections 里的当前连接"：
+      // aedes 接管顺序是 close(旧) → emit clientDisconnect(旧) → emit client(新)，
+      // 同步比较会把接管误判成真断开；延后到 setImmediate 也不保证 client(新)
+      // 一定已经 emit（aedes 的 unsubscribe 链路可跨 tick），实测仍会偶发失败。
+      if (client.__fsuSuperseded) {
+        console.log(`[MQTT] 旧连接已被新连接接管，忽略其断开事件: clientId=${clientId}`);
+        // 仅当 map 里仍指向它时才移除，避免误删新连接登记
+        if (this.gatewayConnections.get(clientId) === client) {
+          this.gatewayConnections.delete(clientId);
+        }
+        return;
+      }
       if (this.gatewayConnections.get(clientId) !== client) {
-        console.log(`[MQTT] 忽略旧连接的断开事件: clientId=${clientId}（已被新连接接管）`);
+        console.log(`[MQTT] 忽略非当前连接的断开事件: clientId=${clientId}`);
         return;
       }
       this.gatewayConnections.delete(clientId);
@@ -366,19 +400,25 @@ export class EmbeddedBroker {
     });
 
     // 客户端断开
+    // 与 trackClientConnection 同理：接管时旧连接会触发本事件，同步比较
+    // clientsById 会把接管误报成"客户端已断开"。改用 authenticate 里打的
+    // `__fsuSuperseded` 标记，不依赖事件先后顺序。
     this.aedes.on('clientDisconnect', (client: any) => {
-      const entry = clientsById.get(client.id);
-      if (entry) {
+      const clientId = client?.id;
+      const entry = clientsById.get(clientId);
+      if (client.__fsuSuperseded) {
+        console.log(`✗ [MQTT] 旧连接已被替换关闭: clientId=${clientId}, username=${client?.username || '(无)'}`);
+      } else if (entry) {
         if (entry.client === client) {
           const duration = Math.round((Date.now() - entry.connectedAt) / 1000);
-          console.log(`✗ [MQTT] 客户端已断开: clientId=${client?.id}, username=${client?.username || '(无)'}, 连接时长=${duration}s`);
-          clientsById.delete(client.id);
+          console.log(`✗ [MQTT] 客户端已断开: clientId=${clientId}, username=${client?.username || '(无)'}, 连接时长=${duration}s`);
+          clientsById.delete(clientId);
         } else {
           // 该 clientId 已有新连接接管，这是被踢掉的旧连接
-          console.log(`✗ [MQTT] 旧连接已被替换关闭: clientId=${client?.id}, username=${client?.username || '(无)'}`);
+          console.log(`✗ [MQTT] 旧连接已被替换关闭: clientId=${clientId}, username=${client?.username || '(无)'}`);
         }
       } else {
-        console.log(`✗ [MQTT] 客户端已断开: clientId=${client?.id}, username=${client?.username || '(无)'}`);
+        console.log(`✗ [MQTT] 客户端已断开: clientId=${clientId}, username=${client?.username || '(无)'}`);
       }
     });
 
