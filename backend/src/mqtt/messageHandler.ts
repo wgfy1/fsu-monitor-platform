@@ -1,5 +1,5 @@
 import database from '../models/database';
-import { routeUplink } from '../protocols/fsu';
+import { normalizeGwId, routeUplink } from '../protocols/fsu';
 
 // ============================================================
 // 业务 Topic 路由（handleDeviceMessage 中按 topic 前缀分发）：
@@ -33,7 +33,10 @@ async function handleGatewayProtocol(deviceId: string | null, topic: string, mes
   if (handled) return;
 
   const parts = topic.split('/');
-  const id = deviceId || parts[2];
+  // gw/v1/{method}/{gwId}：设备ID取 topic 末段，并按协议 3.3 规范化
+  // （去冒号/空白、转小写）。必须与 login/dataReport 使用同一套 gwId，
+  // 否则 device_meters 会存到另一个键下，新网关的字典将无法被读取。
+  const id = deviceId || normalizeGwId(parts[3]);
   if (!id) {
     console.warn(`[MQTT] 厂家协议 topic 缺少设备ID: ${topic}`);
     return;
@@ -52,7 +55,9 @@ async function handleGatewayProtocol(deviceId: string | null, topic: string, mes
   // [{ devId, devName, meters: [{ meterId, meterName, meterType }] }]
   // 只存字典（device_meters 表）供按名称映射展示；不写测量数据、不更新 last_seen。
   if (topic.startsWith('gw/v1/uploadDevInfo/') || payload.method === 'uploadDevInfo') {
-    const uId = parts[3] || id;
+    // 字典按规范化后的网关 ID 独立保存（device_meters.device_id 主键），
+    // 不同网关各自一行，互不覆盖、也不会误用其它网关的字典。
+    const uId = id;
     const devs = Array.isArray(payload.params) ? payload.params : [];
     let meterCount = 0;
     for (const d of devs) meterCount += Array.isArray(d?.meters) ? d.meters.length : 0;
