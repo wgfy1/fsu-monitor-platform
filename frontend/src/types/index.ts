@@ -337,6 +337,8 @@ export interface User {
   status: number;
   /** 最后登录时间（毫秒） */
   last_login_at: number | null;
+  /** 最近一次成功登录的客户端 IP；从未登录或无法获取时为 null */
+  last_login_ip?: string | null;
   created_at: number;
   /** 所属租户名称（后端联表派生；平台账号为 null） */
   tenant_name?: string | null;
@@ -499,4 +501,27 @@ export interface AlarmPushLog {
   detail: string | null;
   /** 创建时间（秒） */
   created_at: number;
+}
+
+/** 操作日志（当前仅有登录成功事件） */
+export interface OperationLog {
+  id: number;
+  /** 操作者用户ID */
+  user_id: number;
+  /** 登录用户名 */
+  username: string;
+  /** 事件类型，当前仅 'login_success' */
+  event_type: string;
+  /** 事件描述，如「用户登录成功」 */
+  description: string;
+  /** 客户端 IP，可能为空 */
+  ip_address: string | null;
+  /** 秒级时间戳 */
+  created_at: number;
+}
+
+/** 操作日志分页结果 */
+export interface OperationLogPage {
+  items: OperationLog[];
+  total: number;
 }

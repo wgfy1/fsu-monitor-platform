@@ -198,6 +198,17 @@ const Users: React.FC = () => {
       )
     },
     {
+      title: '登录 IP',
+      dataIndex: 'last_login_ip',
+      key: 'last_login_ip',
+      width: 150,
+      render: (ip: string | null | undefined) => (
+        ip
+          ? <span style={{ fontSize: 13, color: '#999', fontFamily: 'var(--font-mono)' }}>{ip}</span>
+          : <span style={{ color: '#999' }}>-</span>
+      )
+    },
+    {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',

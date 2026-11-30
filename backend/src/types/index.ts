@@ -101,6 +101,11 @@ export interface User {
   status: number;
   /** 最后登录时间（毫秒） */
   last_login_at: number | null;
+  /**
+   * 最近一次成功登录的客户端 IP。
+   * 从未登录、或无法可靠获取 IP 时为 null（不编造）。
+   */
+  last_login_ip?: string | null;
   /** 创建时间（秒） */
   created_at: number;
 }

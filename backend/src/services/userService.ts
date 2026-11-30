@@ -2,6 +2,8 @@ import bcrypt from 'bcryptjs';
 import database from '../models/database';
 import { User, SafeUser, UserRole } from '../types';
 import { signToken } from '../utils/jwt';
+import { recordLoginSuccess } from './logService';
+import { normalizeIp } from '../utils/clientIp';
 
 /**
  * 首次初始化管理员时的兜底口令（仅当 users 表为空且未配置 ADMIN_INITIAL_PASSWORD 时使用）。
@@ -69,9 +71,11 @@ export class UserService {
    * @param tenantId 租户ID：传入时只返回该租户用户；不传（null/undefined）返回全部（平台管理员用）
    */
   static async list(tenantId?: string | null): Promise<SafeUser[]> {
+    // 只给管理员接口用（路由层 requireAdmin）；显式列出字段，避免把 password 带出。
+    const columns = 'id, username, role, tenant_id, status, last_login_at, last_login_ip, created_at';
     const sql = tenantId
-      ? 'SELECT id, username, role, tenant_id, status, last_login_at, created_at FROM users WHERE tenant_id = ? ORDER BY id ASC'
-      : 'SELECT id, username, role, tenant_id, status, last_login_at, created_at FROM users ORDER BY id ASC';
+      ? `SELECT ${columns} FROM users WHERE tenant_id = ? ORDER BY id ASC`
+      : `SELECT ${columns} FROM users ORDER BY id ASC`;
     const rows = await database.query(sql, tenantId ? [tenantId] : []);
     return rows.map((r: any) => this.toSafeUser(this.toUser(r)));
   }
@@ -207,17 +211,26 @@ export class UserService {
    * 登录校验
    * @returns { token, user }；用户名/密码错误或账号禁用统一返回 null（不区分原因）
    */
-  static async login(username: string, password: string): Promise<{ token: string; user: SafeUser } | null> {
+  static async login(
+    username: string,
+    password: string,
+    /** 客户端 IP（由路由层从请求中取得；取不到时传 undefined） */
+    clientIp?: string | null
+  ): Promise<{ token: string; user: SafeUser } | null> {
     const user = await this.findByUsername(this.normalizeUsername(username));
     if (!user || !user.password) return null;
     const matched = await bcrypt.compare(password, user.password);
     if (!matched || user.status !== 1) return null;
 
-    // 更新最后登录时间（失败不阻断登录），并重读返回最新 last_login_at
+    // 更新最后登录时间与 IP（失败不阻断登录），并重读返回最新值。
+    // 登录失败的分支在上面已经 return，不会执行到这里。
     try {
-      await database.run('UPDATE users SET last_login_at = ? WHERE id = ?', [Date.now(), user.id]);
+      await database.run(
+        'UPDATE users SET last_login_at = ?, last_login_ip = ? WHERE id = ?',
+        [Date.now(), normalizeIp(clientIp) ?? null, user.id]
+      );
     } catch (e) {
-      console.warn('更新 last_login_at 失败:', e);
+      console.warn('更新 last_login_at / last_login_ip 失败:', e);
     }
 
     const token = signToken({
@@ -226,6 +239,15 @@ export class UserService {
       role: user.role,
       tenantId: user.tenant_id ?? null,
     });
+
+    // 记录登录成功（仅此一处调用，保证一次登录只产生一条记录）。
+    // recordLoginSuccess 内部吞掉异常，绝不会影响已经成功的登录。
+    await recordLoginSuccess({
+      userId: user.id,
+      username: user.username,
+      ip: clientIp ?? null,
+    });
+
     const fresh = await this.getById(user.id);
     return { token, user: this.toSafeUser(fresh ?? user) };
   }

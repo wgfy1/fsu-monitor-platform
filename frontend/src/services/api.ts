@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { ApiResponse, Device, Alarm, AlarmStats, PlatformConfig, User, UserRole, LoginResult, AlarmNotifyConfig, AlarmNotifyConfigPatch, AlarmPushLog, NotifyChannel, Site, SiteStats, RegionNode, Tenant, TenantDeletePreview, RemoteGetDataResult, RemoteGetAlarmResult, RemoteSetDataResult, RemoteSetDataItem, RemoteMeterOptionsResult, NtpConfig, DeviceImportPreview, DeviceImportConfirm, SubDeviceOption, SubDeviceCommStatusResult } from '../types';
+import { ApiResponse, Device, Alarm, AlarmStats, PlatformConfig, User, UserRole, LoginResult, AlarmNotifyConfig, AlarmNotifyConfigPatch, AlarmPushLog, NotifyChannel, Site, SiteStats, RegionNode, Tenant, TenantDeletePreview, RemoteGetDataResult, RemoteGetAlarmResult, RemoteSetDataResult, RemoteSetDataItem, RemoteMeterOptionsResult, NtpConfig, DeviceImportPreview, DeviceImportConfirm, SubDeviceOption, SubDeviceCommStatusResult, OperationLogPage } from '../types';
 import { getToken, clearAuth } from '../auth';
 
 // 创建axios实例
@@ -646,3 +646,26 @@ export const notifyApi = {
 };
 
 export default apiClient;
+/**
+ * 操作日志API
+ *
+ * 后端整路由 requirePlatformAdmin：租户账号与普通用户调用会被 403。
+ * 前端隐藏入口不构成权限保护，真正的边界在服务端。
+ */
+export const logApi = {
+  /**
+   * 查询操作日志（按时间倒序，最新在前）
+   * @param page 从 1 开始
+   */
+  list: (params?: {
+    username?: string;
+    /** 秒级时间戳（含） */
+    startTime?: number;
+    /** 秒级时间戳（含） */
+    endTime?: number;
+    page?: number;
+    pageSize?: number;
+  }): Promise<ApiResponse<OperationLogPage>> => {
+    return apiClient.get('/logs', { params });
+  },
+};

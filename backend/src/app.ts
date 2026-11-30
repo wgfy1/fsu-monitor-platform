@@ -15,6 +15,7 @@ import sitesRouter from './routes/sites';
 import regionsRouter from './routes/regions';
 import tenantsRouter from './routes/tenants';
 import notifyRouter from './routes/notify';
+import logsRouter from './routes/logs';
 import { authMiddleware } from './middleware/auth';
 
 /**
@@ -29,6 +30,22 @@ const STATIC_DIR = process.env.STATIC_DIR || path.resolve(__dirname, '../../fron
  */
 function createApp(): express.Application {
   const app = express();
+
+  /**
+   * 反向代理信任配置
+   *
+   * 这里**关闭** Express 内置的 trust proxy：客户端 IP 改由
+   * `utils/clientIp.ts` 的 resolveClientIp() 统一计算，它按
+   * TRUSTED_PROXIES 白名单决定是否采信 X-Real-IP / X-Forwarded-For。
+   *
+   * 之所以不把逻辑留给 req.ip：
+   *   - 之前配置成 ['loopback','linklocal','uniquelocal'] 等于信任全部私网来源，
+   *     任何内网机器/被控容器直连 3001 并伪造 XFF 都能改写登录 IP；
+   *   - 自研解析器只信任白名单内的地址，且优先用 Nginx 覆盖写入的 X-Real-IP。
+   *
+   * 关掉后 req.ip 恒等于 socket 地址（可信），不会再被任何转发头影响。
+   */
+  app.set('trust proxy', false);
 
   // 中间件配置
   app.use(cors());
@@ -116,6 +133,8 @@ function createApp(): express.Application {
   app.use('/api/config', configRouter);
   // 告警推送配置与记录（路由内部 requireAdmin，仅管理员）
   app.use('/api/notify', notifyRouter);
+  // 操作日志（整路由 requirePlatformAdmin，仅平台管理员）
+  app.use('/api/logs', logsRouter);
 
   // ============================================================
   // 前端静态托管（单端口部署：一个地址同时服务页面与 API）

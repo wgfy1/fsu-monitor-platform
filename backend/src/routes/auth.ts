@@ -2,6 +2,7 @@ import { Router } from 'express';
 import UserService from '../services/userService';
 import { SafeUser } from '../types';
 import { authMiddleware } from '../middleware/auth';
+import { resolveClientIp } from '../utils/clientIp';
 
 const router = Router();
 
@@ -16,7 +17,14 @@ router.post('/login', async (req, res) => {
     res.sendBadRequest('请输入用户名和密码');
     return;
   }
-  const result = await UserService.login(String(username), String(password));
+  // 客户端 IP 由统一解析器计算（见 utils/clientIp.ts）：
+  // 非可信来源只取 socket 地址，可信代理才读 X-Real-IP / X-Forwarded-For。
+  // `users.last_login_ip` 与 `operation_logs.ip_address` 共用这一个值。
+  const result = await UserService.login(
+    String(username),
+    String(password),
+    resolveClientIp(req)
+  );
   if (!result) {
     // 统一提示，不区分"用户不存在/密码错误/账号禁用"
     res.sendUnauthorized('用户名或密码错误');

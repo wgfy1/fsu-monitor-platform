@@ -267,6 +267,8 @@ export class Database {
           tenant_id TEXT UNIQUE,
           status INTEGER NOT NULL DEFAULT 1,
           last_login_at INTEGER,
+          -- 最近一次成功登录的客户端 IP（从未登录为 NULL）
+          last_login_ip TEXT,
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
       `, '用户表');
@@ -345,6 +347,36 @@ export class Database {
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
       `, '告警推送记录表');
+
+      // 操作日志表（当前只记录用户登录成功事件，见 LogService）
+      //
+      // 与 alarm_push_logs 的区别：后者是「告警推送投递记录」，本表是「用户操作留痕」，
+      // 字段语义完全不同，因此独立建表而不是复用。
+      // created_at 沿用全库统一的秒级时间戳（strftime('%s')），与 alarms.created_at 一致。
+      await run(`
+        CREATE TABLE IF NOT EXISTS operation_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          -- 操作者（登录日志即被登录账号；用户被删除后日志仍保留，故不设外键）
+          user_id INTEGER NOT NULL,
+          username TEXT NOT NULL,
+          -- 事件类型：当前仅 'login_success'
+          event_type TEXT NOT NULL,
+          description TEXT NOT NULL,
+          -- 客户端 IP；无法可靠获取时允许为空
+          ip_address TEXT,
+          created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        )
+      `, '操作日志表');
+
+      // 查询索引：列表默认按时间倒序 + 支持按用户名筛选
+      await run(
+        `CREATE INDEX IF NOT EXISTS idx_operation_logs_created ON operation_logs (created_at DESC)`,
+        '操作日志时间索引'
+      );
+      await run(
+        `CREATE INDEX IF NOT EXISTS idx_operation_logs_username ON operation_logs (username)`,
+        '操作日志用户名索引'
+      );
     }
   }
 
@@ -385,6 +417,8 @@ export class Database {
       // 多租户：devices/users 归属租户（存量数据均为 NULL=平台/未分配）
       `ALTER TABLE devices ADD COLUMN tenant_id TEXT`,
       `ALTER TABLE users ADD COLUMN tenant_id TEXT`,
+      // 最近一次成功登录 IP（存量账号为 NULL，不回填）
+      `ALTER TABLE users ADD COLUMN last_login_ip TEXT`,
       // 站点：设备归属站点（NULL=未分配）。仅新增列，不动存量数据
       `ALTER TABLE devices ADD COLUMN site_id INTEGER`,
       // 告警推送记录归属租户（存量记录为 NULL=平台级）
@@ -482,6 +516,9 @@ export class Database {
         `DELETE FROM users WHERE tenant_id IS NOT NULL`,
 
         // 2) 重建 users：为 tenant_id 加唯一约束（一个租户最多一个用户）
+        //    注意：本迁移只在「尚无 tenants 表的极旧库」上执行，此时 users
+        //    可能还没有 last_login_ip 列（migrateColumns 已先行加列，但为兼容
+        //    从更早备份恢复的库，这里 SELECT 不引用该列 —— 旧库中它必然为 NULL）。
         `CREATE TABLE users_new (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -490,6 +527,7 @@ export class Database {
            tenant_id TEXT UNIQUE,
            status INTEGER NOT NULL DEFAULT 1,
            last_login_at INTEGER,
+           last_login_ip TEXT,
            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
          )`,
         `INSERT INTO users_new (id, username, password, role, tenant_id, status, last_login_at, created_at)
@@ -632,8 +670,11 @@ export class Database {
            tenant_id TEXT UNIQUE,
            status INTEGER NOT NULL DEFAULT 1,
            last_login_at INTEGER,
+           last_login_ip TEXT,
            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
          )`);
+        // SELECT 不引用 last_login_ip：本迁移针对「仍含 name 列的极旧库」，
+        // 该列可能尚不存在（migrateColumns 已先行加列，但这里不依赖它）。
         await this.run(
           `INSERT INTO users_new (id, username, password, role, tenant_id, status, last_login_at, created_at)
              SELECT id, username, password, role, tenant_id, status, last_login_at, created_at FROM users`
