@@ -40,13 +40,16 @@
 
   /* 左侧导航配色（深蓝绿）：与 App.tsx 里 ConfigProvider 的 Menu token 同源，
    * 改色时两处一起改；这里供 CSS 侧的图标/平台名称使用。 */
-  --sider-bg: #0B3D50;
-  --sider-title-fg: #FFFFFF;
-  --sider-text: #E6F0F4;
-  --sider-icon: #C8D6DE;
-  --sider-hover-bg: #14516A;
-  --sider-selected-bg: #174E6B;
+  /* 色值取自设计参考图 sidebar-target.png 的实际像素采样 */
+  --sider-bg: #09374B;
+  --sider-title-fg: #2299DD;   /* 平台名称：青蓝色 */
+  --sider-text: #C9D4DA;
+  --sider-icon: #9FB0BA;
+  --sider-hover-bg: #0C3B52;
+  --sider-selected-bg: #11485E;
   --sider-selected-fg: #FFFFFF;
+  --sider-arrow: #7E9099;   /* 子菜单下拉箭头：灰蓝色，比文字更低调 */
+  --sider-submenu-bg: #062C3C;  /* 子菜单区：比一级菜单更深，形成层级 */
 }
 
 /* 正文基础字体与字号，避免各页面各自设定。
@@ -464,7 +467,7 @@ body,
   height: 100%;
 }
 
-/* 平台名称：侧栏最顶部、左对齐，白色加粗 */
+/* 平台名称：侧栏最顶部、左对齐，青蓝色加粗（参考图取色 #2299DD） */
 .app-sider__logo {
   height: 64px;
   flex-shrink: 0;
@@ -486,8 +489,8 @@ body,
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  /* 菜单与平台名称之间留一点呼吸空间 */
-  padding-top: 8px;
+  /* 参考图首个菜单项紧贴标题下方，只留 4px 呼吸空间 */
+  padding: 4px 0;
 }
 
 /* ---------- 卡片统一 ---------- */
@@ -565,7 +568,7 @@ body,
  *   侧栏背景 #0B3D50 / 平台名称 #FFFFFF
  *   普通菜单文字 #E6F0F4 / 图标 #C8D6DE
  *   选中背景 #174E6B / 文字与图标 #FFFFFF
- *   悬停背景 #14516A
+ *   悬停背景 #14516A / 子菜单箭头 #8FA7B3（灰蓝，比文字低调）
  * 背景、文字、选中/悬停背景由 App.tsx 的 ConfigProvider Menu token 给出；
  * 这里只补 token 覆盖不到的部分：图标颜色、去掉旧的浅色选中态残留、
  * 以及菜单根节点的背景（与侧栏同色，不出现色块分界）。
@@ -586,10 +589,43 @@ body,
   display: none !important;
 }
 
-/* 菜单项圆角与内缩（与 token 一致，避免 antd 默认贴边） */
-.app-sider .ant-menu-inline .ant-menu-item {
-  width: calc(100% - 16px);
-  border-radius: 6px;
+/* 菜单项：占满整行宽度（与参考图一致，选中/悬停底色铺满侧栏，不做内缩圆角块）。
+ * 每行 56px 由 token 的 itemHeight 控制；横向内边距决定图标左边缘位置。 */
+.app-sider .ant-menu-inline > .ant-menu-item,
+.app-sider .ant-menu-inline > .ant-menu-submenu > .ant-menu-submenu-title {
+  width: 100%;
+  border-radius: 0;
+  padding-inline: 18px !important;
+}
+
+/* ---------- 子菜单（参考图风格） ----------
+ * 子菜单区背景略深于一级菜单，形成层级；
+ * 行高 46px（一级 56px），文字缩进与图标对齐。
+ * 只作用于 .app-sider 内的二级项，不影响页面里其它 Menu。 */
+.app-sider .ant-menu-inline .ant-menu-sub {
+  background: var(--sider-submenu-bg) !important;
+}
+
+.app-sider .ant-menu-inline .ant-menu-sub .ant-menu-item {
+  width: 100%;
+  height: 46px !important;
+  line-height: 46px !important;
+  margin: 0 !important;
+  border-radius: 0;
+  /* 缩进：与一级菜单图标起始位置保持一致，文字左边缘对齐一级菜单图标 */
+  padding-inline-start: 46px !important;
+  padding-inline-end: 18px !important;
+  font-size: 13px;
+}
+
+/* 子菜单选中项：左侧细竖条 + 略亮背景，层级清晰但不过度装饰 */
+.app-sider .ant-menu-inline .ant-menu-sub .ant-menu-item-selected {
+  background: var(--sider-selected-bg) !important;
+  box-shadow: inset 2px 0 0 var(--sider-title-fg);
+}
+
+.app-sider .ant-menu-inline .ant-menu-sub .ant-menu-item:hover {
+  background: var(--sider-hover-bg) !important;
 }
 
 /* 图标颜色独立于文字（#C8D6DE ≠ #E6F0F4），token 管不到，用 CSS 指定。
@@ -613,6 +649,65 @@ body,
 
 .app-sider .ant-menu-item-selected {
   font-weight: 500;
+}
+
+/* ---------- 子菜单下拉箭头 ----------
+ * App.tsx 通过 Menu 的 expandIcon 把 antd 默认的「两条斜线」箭头换成 DownOutlined。
+ * 注意：一旦 expandIcon 是函数，rc-menu 会直接采用它的返回值，**不再渲染**
+ * 原来那个 <i class="ant-menu-submenu-arrow"> 包裹层，图标成为 submenu-title 的
+ * 直接子元素。因此不能沿用 antd 的绝对定位规则，改为：
+ *   - inline 模式下 submenu-title 本身就是 flex + align-items:center → 图标天然垂直居中；
+ *   - label 所在的 .ant-menu-title-content 是 flex:auto → 图标被推到标题最右侧。
+ * 这里只补尺寸、颜色、右侧间距与展开时的翻转。 */
+/* 选择器写到 .ant-menu 这一层（3 个类）：antd 有一条
+ * `.ant-menu-submenu-title .anticon { font-size: 14px }`（:where(.css-xxx) 不计特异度
+ * → 实际 2 个类）。只写 2 个类会打平，而 antd 的运行时样式注入在后 → antd 赢，
+ * 箭头仍按 14px 渲染。多带一层 .ant-menu 才能稳定压过它。 */
+.app-sider .ant-menu .app-sider__chevron {
+  flex: none;
+  margin-inline-start: 8px;
+  font-size: 12px;
+  min-width: 0;
+  color: var(--sider-arrow);
+  transition: transform 0.25s ease, color 0.3s ease;
+}
+
+/* 展开时旋转 180°（箭头尖朝上）；class 由 rc-menu 在展开后加到 submenu 上，
+   收起时自动移除 → 恢复朝下。 */
+.app-sider .ant-menu .ant-menu-submenu-open > .ant-menu-submenu-title .app-sider__chevron {
+  transform: rotate(180deg);
+}
+
+/* 悬停时箭头随文字一起提亮；默认保持灰蓝色，比文字低调 */
+.app-sider .ant-menu .ant-menu-submenu-title:hover .app-sider__chevron {
+  color: var(--sider-selected-fg);
+}
+
+/* 箭头右侧间距：与左侧 18px 内边距对称，六个一级菜单箭头因此落在同一水平位置 */
+.app-sider .ant-menu .ant-menu-submenu-title {
+  padding-inline-end: 18px;
+}
+
+/* 一级菜单图标：固定 18px 宽并居中，避免不同图标字形宽度不同导致文字起点错位
+   （参考图里所有菜单文字左边缘严格对齐） */
+.app-sider .ant-menu-inline > .ant-menu-item .anticon,
+.app-sider .ant-menu-inline > .ant-menu-item .ant-menu-item-icon,
+.app-sider .ant-menu-inline > .ant-menu-submenu > .ant-menu-submenu-title .anticon,
+.app-sider .ant-menu-inline > .ant-menu-submenu > .ant-menu-submenu-title .ant-menu-item-icon {
+  width: 18px;
+  min-width: 18px;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+}
+
+/* 图标与文字的间距（参考图约 10px）。antd 默认 10px 来自 iconMarginInlineEnd，
+   这里显式声明，避免 token 变化时失效。 */
+.app-sider .ant-menu-inline > .ant-menu-item > .ant-menu-title-content,
+.app-sider .ant-menu-inline > .ant-menu-submenu > .ant-menu-submenu-title > .ant-menu-title-content {
+  margin-inline-start: 10px;
 }
 
 /* ---------- 站点分布图 ---------- */
@@ -1230,5 +1325,152 @@ body,
 
   .device-detail .device-detail__overview-card > .ant-card-body {
     padding: 10px 16px;
+  }
+}
+
+/* ---------- 报表页公用组件（ReportKit）----------
+ * 三个报表页共用同一套指标行 / 图表卡 / 明细卡，保证跨页视觉一致。
+ * 只定义结构与间距，颜色沿用全局变量，不引入新色板。 */
+.report-stat-row {
+  display: grid;
+  /* 自适应列数：宽屏 4 列，窄屏自动降为 2 列 / 1 列，不出现横向滚动 */
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.page-container .report-stat {
+  border-radius: 8px;
+}
+
+.page-container .report-stat > .ant-card-body {
+  padding: 14px 16px;
+}
+
+.report-stat__label {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-muted);
+}
+
+.report-stat__value {
+  margin-top: 2px;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 30px;
+  color: var(--text-title);
+  font-variant-numeric: tabular-nums;
+}
+
+.report-stat__unit {
+  margin-left: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.report-stat__hint {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-muted);
+}
+
+.page-container .report-chart-card {
+  border-radius: 8px;
+}
+
+.page-container .report-chart-card > .ant-card-head {
+  min-height: 44px;
+  padding-inline: 16px;
+}
+
+.page-container .report-chart-card > .ant-card-head .ant-card-head-title {
+  font-size: 14px;
+}
+
+.page-container .report-chart-card > .ant-card-body {
+  padding: 12px 16px 16px;
+}
+
+/* 标题 + 口径（单位/统计维度）同处一行，口径永远紧跟标题 */
+.report-chart-card__title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.report-chart-card__meta {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+/* 表格型明细卡：表格自带边距时不再叠加卡片内边距 */
+.page-container .report-chart-card > .ant-card-body > .ant-table-wrapper {
+  margin: -4px 0 0;
+}
+
+/* 报表页图表并排：两列等宽，窄屏自动降为单列（不用 flex-basis 硬折行） */
+.report-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+/* ---------- 报表明细区：表格内部纵向滚动 ----------
+ * 问题（已用真实浏览器定位）：
+ *   报表页用 PageContainer 默认的 card={true}，其 --fill 高度链是为「单表格列表页」
+ *   设计的（.page-container__main 直接挂 .ant-table-wrapper）。报表页的 DOM 是
+ *   工具栏卡 + 多张图表/明细卡，表格并不是卡片的直接子节点，高度链接不上：
+ *     - .ant-card-body 是 overflow: hidden，卡片高度被 --fill 锁死在视口内；
+ *     - .ant-table-content 没有 max-height，overflow-y 为 visible；
+ *   结果就是「明细内容超出卡片高度直接被裁掉，且任何地方都滚不动」。
+ *
+ * 修复策略（不套用 --fill 的单表格高度链，也避免影响其他页面）：
+ *   1) 明细卡自身不限高，随内容撑开，由页面滚动承担整体浏览；
+ *   2) 表格滚动区给一个明确的 max-height，超出部分在**卡片内部**滚动；
+ *   3) 表头 sticky 必须加在 <thead> 上：实测 th 上的 sticky 在同一表格内不生效
+ *      （table-layout 的负偏移），加在 thead 上可稳定吸顶。
+ *
+ * 只作用于带 .report-detail-card 的卡片，图表卡与其他页面不受影响。 */
+.page-container .report-detail-card > .ant-card-body {
+  /* 明细卡不再参与外层 --fill 的高度压缩，避免内容被裁切 */
+  overflow: visible;
+}
+
+.page-container .report-detail-card > .ant-card-body > .ant-table-wrapper {
+  /* 表格宽度交给 antd 的 scroll.x，这里只处理纵向 */
+  min-width: 0;
+}
+
+.page-container .report-detail-card > .ant-card-body > .ant-table-wrapper
+  .ant-table-content {
+  /* 明细区高度上限：约 10 行数据 + 表头，超出内部滚动。
+     不用 100% / vh，避免依赖尚未接通的祖先高度链。 */
+  max-height: 420px;
+  /* 必须 !important：开启横向滚动（scroll={{ x }}）时，rc-table 会给这个元素
+     打**内联** overflow-y: hidden（见 rc-table Table.js 的 horizonScroll 分支）。
+     不加 !important 时报警报表（唯一配了 scroll.x 的明细表）仍是 hidden，
+     表现为 scrollTop 无法改变 —— 与纵向滚动设计直接冲突。 */
+  overflow-y: auto !important;
+}
+
+/* 表头吸顶：必须落在 thead 上（见上方说明），且滚动参照物是上面的
+ * .ant-table-content —— 它现在确实是 overflow-y: auto 的滚动容器。 */
+.page-container .report-detail-card > .ant-card-body > .ant-table-wrapper
+  .ant-table-thead {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+
+/* 窄屏把明细区压矮一些，避免一屏只剩明细表 */
+@media (max-width: 1366px) {
+  .page-container .report-detail-card > .ant-card-body > .ant-table-wrapper
+    .ant-table-content {
+    max-height: 360px;
   }
 }

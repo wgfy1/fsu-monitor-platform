@@ -759,7 +759,7 @@ const DeviceList: React.FC = () => {
           showIcon
           style={{ marginBottom: 12 }}
           message="导入的是设备基础档案，不包含实时数据"
-          description="流程：下载模板 → 填写 → 选择文件预校验 → 确认导入。确认后在一个事务内写入全部设备，任意一行失败则全部回滚。"
+          description="流程：下载模板 → 填写 → 预校验 → 确认导入（全量成功或全部回滚）。"
         />
 
         <Space wrap style={{ marginBottom: 12 }}>
@@ -878,7 +878,7 @@ const DeviceList: React.FC = () => {
               showIcon
               style={{ marginBottom: 12 }}
               message={`该设备当前归属站点「${tenantTarget.site_name}」`}
-              description="修改归属租户后，将自动解除该设备的站点分配（归属站点变为「未分配」）。站点本身不受影响。"
+              description="修改归属租户后，该设备将解除站点分配。"
             />
           )}
           <Form.Item

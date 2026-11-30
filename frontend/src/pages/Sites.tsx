@@ -628,7 +628,6 @@ const Sites: React.FC = () => {
             allowClear
           />
           <Button icon={<ReloadOutlined />} onClick={loadSites} loading={loading}>刷新</Button>
-          <span className="page-toolbar__hint">点击左侧箭头展开查看站点设备</span>
         </>
       }
     >
@@ -793,8 +792,8 @@ const Sites: React.FC = () => {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="操作方式：在左栏勾选设备，点「>」箭头（或双击）把它移动到右栏「已关联设备」，再点保存。"
-          description="只能选择本租户已拥有、且未归属其他站点的设备；一个设备最多归属一个站点。移回左栏即为解除关联（设备不会被删除）。"
+          message="左栏勾选设备移到右栏，点保存生效；移回左栏即解除关联。"
+          description="仅可选择本租户、且未归属其他站点的设备；一台设备最多归属一个站点。"
         />
         <Transfer
           dataSource={bindDataSource}

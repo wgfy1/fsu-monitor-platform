@@ -128,7 +128,7 @@ const SmsNotify: React.FC = () => {
             type="warning"
             showIcon
             message="短信通道未接入服务商，当前不可用"
-            description="平台尚未接入真实短信服务商（后端 sendSms 为预留实现）。下方「服务商 / 接口地址 / AccessKey / Secret」为预留占位，不可编辑；「测试发送」不可用。已配置的接收手机号会正常保存，接入服务商后即可生效。"
+            description="服务商参数为预留占位、不可编辑；接收手机号仍会正常保存。"
           />
         )}
 

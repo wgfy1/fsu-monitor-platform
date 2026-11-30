@@ -872,15 +872,14 @@ const DeviceDetail: React.FC = () => {
               showIcon
               style={{ marginBottom: 12 }}
               message="该网关还没有点位字典"
-              description="网关尚未上传过 uploadDevInfo 字典，无法提供点位下拉；可手工填写 devId / meterId 后下发。"
+              description="无法提供点位下拉，可手工填写 devId / meterId 后下发。"
             />
           )}
           <Alert
             type="warning"
             showIcon
             style={{ marginBottom: 12 }}
-            message="网关返回成功仅代表指令已被受理"
-            description="下发成功后平台会自动刷新一次实时数据以确认设备实际值，但请以设备实际状态为准。"
+            message="返回成功仅代表指令已受理，请以设备实际状态为准"
           />
           <Form form={setForm} layout="vertical" initialValues={{ items: [{}] }}>
             <Form.List name="items">
@@ -981,12 +980,14 @@ const DeviceDetail: React.FC = () => {
           footer={<Button onClick={() => setAlarmQueryResult(null)}>关闭</Button>}
           width={820}
         >
+          {/* 只保留必需的业务口径：这批数据不写平台告警库。
+              网关返回码是排查依据，移到弹窗标题右侧而不是占一整行说明。 */}
           <Alert
             type="info"
             showIcon
             style={{ marginBottom: 12 }}
-            message={`这是平台主动查询网关得到的实时告警（网关 code=${alarmQueryResult?.code ?? 0}）`}
-            description="仅作实时状态展示，不写入平台告警记录。子设备告警状态仍以网关主动上报的告警为准。"
+            message="实时查询结果，不写入平台告警记录"
+            description={`网关返回 code=${alarmQueryResult?.code ?? 0}；子设备告警以网关主动上报为准。`}
           />
           <Table
             columns={[
