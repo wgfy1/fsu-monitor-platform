@@ -1,0 +1,1307 @@
+#!/usr/bin/env bash
+# ============================================================
+# FSU 平台生产部署脚本（正式版，纳入 Git：ops/deploy.sh）
+#
+# 用法：sudo bash /opt/fsu-deploy/deploy.sh <代码压缩包>
+#
+# 安全模型：
+#   1. 归档在解压前由 Python 校验器全量检查（类型/路径/重复/冲突/多根/受保护路径）；
+#   2. TARGET 清单为 NUL 分隔二进制格式；PRE/TARGET/NEW 全部经 sort -z / comm -z；
+#   3. 解压前、解压后、恢复前均对目标路径做逐级 lstat 检查（不跟随符号链接）；
+#   4. 代码备份生成全量清单（类型/大小/SHA256）；恢复后逐项核验；
+#   5. 新增文件用 rm -f 逐条安全删除，新增目录用 rmdir 自底向上清理；
+#   6. 回滚状态机独立记录容器/代码/文件清理/目录清理，互不掩盖；
+#   7. 所有失败路径保留原始退出码。
+#
+# ⚠️ TOCTOU：普通 GNU tar 解压无法消除「检查后父目录被替换为符号链接」的竞态。
+#    本脚本采用 fail-closed（无法确认安全即拒绝），但不声称已彻底消除。
+#
+# 安全约束：本脚本不创建、不迁移、不删除、不覆盖生产数据库。
+# ============================================================
+set -Eeuo pipefail
+
+APP_DIR="${FSU_APP_DIR:-/opt/fsu-platform}"
+ARCHIVE="${1:-}"
+BACKUP_DIR="/data/fsu-data/deploy-backups"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+DB_BACKUP="${BACKUP_DIR}/fsu.db.pre-deploy-${STAMP}"
+CODE_BACKUP="${BACKUP_DIR}/code.pre-deploy-${STAMP}.tar.gz"
+PROD_DATA_DIR="/data/fsu-data"
+PROD_DB="${PROD_DATA_DIR}/fsu.db"
+
+COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
+PROD_COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
+ENV_FILE="${APP_DIR}/frontend/.env"
+
+# 清单与临时文件
+WORK_DIR=""
+PRE_MANIFEST=""
+TARGET_MANIFEST=""
+NEW_MANIFEST=""
+BACKUP_MANIFEST=""
+NEW_FILES=""
+NEW_DIRS=""
+SKIPPED_LIST=""
+PROTECTED_BEFORE=""
+PROTECTED_AFTER=""
+KEY_HASHES=""
+
+CONFIG_JSON=""
+BUILD_LOG=""
+MOUNTS_JSON=""
+ENV_JSON=""
+
+# 部署状态
+DEPLOY_STARTED=0
+UP_ATTEMPTED=0
+DEPLOY_SUCCESS=0
+CODE_BACKUP_READY=0
+CODE_REPLACE_STARTED=0
+CODE_RESTORED=0
+
+# 回滚状态机（not_run | success | failure | partial）
+CONTAINER_RB_STATE="not_run"
+CODE_RESTORE_STATE="not_run"
+FILE_CLEAN_STATE="not_run"
+DIR_CLEAN_STATE="not_run"
+ROLLBACK_RAN=0
+ROLLBACK_IN_PROGRESS=0
+CONTAINER_RB_REQUIRED=0
+CODE_RESTORE_REQUIRED=0
+
+OLD_IMAGE_ID=""
+OLD_IMAGE_REF=""
+ROLLBACK_TAG=""
+
+log() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
+die() { printf '\n[错误] %s\n' "$*" >&2; exit 1; }
+
+compose() {
+  docker compose --env-file "$ENV_FILE" -f "$PROD_COMPOSE_FILE" "$@"
+}
+
+# ============================================================
+# 受保护路径规则（五个阶段共用）
+# ============================================================
+PROTECTED_PREFIXES=(
+  ".env" "backend/.env" "frontend/.env"
+  "backend/data" ".git"
+  "node_modules" "backend/node_modules" "frontend/node_modules"
+  "uploads" "backend/uploads" "public/uploads"
+)
+PROTECTED_DB_SUFFIXES=( ".db" ".db-wal" ".db-shm" ".db-journal" ".sqlite" ".sqlite3" )
+
+# 返回 0 = 受保护
+is_protected_rel() {
+  local p="$1"
+  p="${p#./}"
+  local pre
+  for pre in "${PROTECTED_PREFIXES[@]}"; do
+    if [[ "$p" == "$pre" || "$p" == "$pre"/* ]]; then return 0; fi
+  done
+  # 数据库后缀仅在 backend/data 下生效，避免宽泛 *.db 误伤源码
+  if [[ "$p" == "backend/data"/* ]]; then
+    local suf
+    for suf in "${PROTECTED_DB_SUFFIXES[@]}"; do
+      if [[ "$p" == *"$suf" ]]; then return 0; fi
+    done
+  fi
+  return 1
+}
+
+# ============================================================
+# 严格校验：容器实际挂载 + 环境变量
+# ============================================================
+verify_running_backend() {
+  local context_label="$1"
+  local running
+
+  running="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
+  if [[ "$running" != "true" ]]; then
+    printf '[校验失败-%s] fsu-backend 未处于运行状态（Running=%s）\n' "$context_label" "${running:-unknown}" >&2
+    return 1
+  fi
+
+  if ! docker inspect fsu-backend --format '{{json .Mounts}}' > "$MOUNTS_JSON" 2>/dev/null; then
+    printf '[校验失败-%s] 无法读取容器挂载信息\n' "$context_label" >&2
+    return 1
+  fi
+  if ! docker inspect fsu-backend --format '{{json .Config.Env}}' > "$ENV_JSON" 2>/dev/null; then
+    printf '[校验失败-%s] 无法读取容器环境变量\n' "$context_label" >&2
+    return 1
+  fi
+
+  if ! python3 - "$MOUNTS_JSON" "$ENV_JSON" "$PROD_DATA_DIR" <<'PY_VERIFY_CONTAINER'
+import json, sys
+
+mounts_path, env_path, prod_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+
+with open(mounts_path, encoding="utf-8") as f:
+    mounts = json.load(f)
+with open(env_path, encoding="utf-8") as f:
+    env_items = json.load(f)
+
+errors = []
+destinations = [m.get("Destination") for m in mounts if isinstance(m, dict)]
+dups = {d for d in destinations if destinations.count(d) > 1}
+if dups:
+    errors.append("存在重复挂载目标：%s" % sorted(dups))
+
+app_data = [m for m in mounts if isinstance(m, dict) and m.get("Destination") == "/app/data"]
+if len(app_data) != 1:
+    errors.append("/app/data 挂载数量必须为 1，实际为 %d" % len(app_data))
+elif app_data[0].get("Source") != prod_dir:
+    errors.append("/app/data 挂载来源必须为 %s，实际为 %s"
+                  % (prod_dir, app_data[0].get("Source")))
+
+nested = [m.get("Destination") for m in mounts
+          if isinstance(m, dict) and str(m.get("Destination", "")).startswith("/app/data/")]
+if nested:
+    errors.append("存在 /app/data 子路径嵌套挂载：%s" % nested)
+
+env = {}
+for item in env_items:
+    if isinstance(item, str) and "=" in item:
+        k, _, v = item.partition("=")
+        env[k] = v
+
+def expect(key, value):
+    actual = env.get(key)
+    if actual != value:
+        errors.append("容器环境变量 %s 期望 %r，实际 %r" % (key, value, actual))
+
+expect("NODE_ENV", "production")
+expect("DB_PATH", "/app/data/fsu.db")
+expect("FSU_DATA_SOURCE", prod_dir)
+
+if env.get("FSU_ALLOW_LOCAL_DATA_DIR", "") != "":
+    errors.append("容器环境变量 FSU_ALLOW_LOCAL_DATA_DIR 必须为空，实际为 %r"
+                  % env.get("FSU_ALLOW_LOCAL_DATA_DIR"))
+
+if errors:
+    for e in errors:
+        print("[容器校验] " + e, file=sys.stderr)
+    raise SystemExit(1)
+print("[容器校验] 通过：/app/data 唯一挂载 -> %s；环境变量符合生产要求" % prod_dir)
+PY_VERIFY_CONTAINER
+  then
+    printf '[校验失败-%s] 容器实际挂载或环境变量不符合生产要求\n' "$context_label" >&2
+    return 1
+  fi
+
+  if ! docker exec fsu-backend sh -lc 'test -s /app/data/fsu.db' >/dev/null 2>&1; then
+    printf '[校验失败-%s] 容器内 /app/data/fsu.db 不存在或为空\n' "$context_label" >&2
+    return 1
+  fi
+  return 0
+}
+
+# ============================================================
+# 严格校验：Compose 解析结果
+# ============================================================
+verify_compose_config() {
+  local cfg="$1"
+  python3 - "$cfg" "$APP_DIR" "$PROD_DATA_DIR" <<'PY_VERIFY_COMPOSE'
+import json, sys
+
+cfg_path, app_dir, prod_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(cfg_path, encoding="utf-8") as f:
+    cfg = json.load(f)
+
+backend = (cfg.get("services") or {}).get("backend")
+if not backend:
+    raise SystemExit("Compose 中找不到 backend 服务")
+
+errors = []
+volumes = [v for v in (backend.get("volumes") or []) if isinstance(v, dict)]
+targets = [v.get("target") for v in volumes]
+dups = {t for t in targets if targets.count(t) > 1}
+if dups:
+    errors.append("Compose 存在重复挂载目标：%s" % sorted(dups))
+
+app_data = [v for v in volumes if v.get("target") == "/app/data"]
+if len(app_data) != 1:
+    errors.append("/app/data 挂载数量必须为 1，实际为 %d" % len(app_data))
+elif app_data[0].get("source") != prod_dir:
+    errors.append("/app/data 挂载来源必须为 %s，实际为 %s"
+                  % (prod_dir, app_data[0].get("source")))
+
+nested = [v.get("target") for v in volumes
+          if str(v.get("target", "")).startswith("/app/data/")]
+if nested:
+    errors.append("存在 /app/data 子路径嵌套挂载：%s" % nested)
+
+env = backend.get("environment") or {}
+if isinstance(env, list):
+    parsed = {}
+    for item in env:
+        if isinstance(item, str):
+            k, _, v = item.partition("=")
+            parsed[k] = v
+    env = parsed
+else:
+    env = {str(k): "" if v is None else str(v) for k, v in env.items()}
+
+def expect(key, value):
+    actual = env.get(key)
+    if actual != value:
+        errors.append("Compose 环境变量 %s 期望 %r，实际 %r" % (key, value, actual))
+
+expect("NODE_ENV", "production")
+expect("DB_PATH", "/app/data/fsu.db")
+expect("FSU_DATA_SOURCE", prod_dir)
+
+if env.get("FSU_ALLOW_LOCAL_DATA_DIR", "") != "":
+    errors.append("Compose 环境变量 FSU_ALLOW_LOCAL_DATA_DIR 必须为空")
+
+build = backend.get("build") or {}
+if build.get("context") != app_dir:
+    errors.append("Docker 构建上下文必须是 %s，当前为 %s" % (app_dir, build.get("context")))
+if build.get("dockerfile") not in (app_dir + "/backend/Dockerfile", "backend/Dockerfile"):
+    errors.append("Dockerfile 路径不符合预期：%s" % build.get("dockerfile"))
+
+args = build.get("args") or {}
+if isinstance(args, list):
+    parsed = {}
+    for item in args:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            parsed[k] = v
+    args = parsed
+if not isinstance(args, dict):
+    raise SystemExit("无法识别 backend.build.args，停止部署")
+for key in ("REACT_APP_AMAP_KEY", "REACT_APP_AMAP_SECURITY_CODE"):
+    value = args.get(key)
+    if value is None or str(value).strip() == "":
+        errors.append("地图构建参数缺失或为空：%s" % key)
+
+if errors:
+    for e in errors:
+        print("[Compose 校验] " + e, file=sys.stderr)
+    raise SystemExit(1)
+print("[Compose 校验] 通过：/app/data 唯一挂载 -> %s；环境变量与构建参数符合要求" % prod_dir)
+PY_VERIFY_COMPOSE
+}
+
+# ============================================================
+# 归档校验器：全量检查并生成 TARGET（NUL 分隔，二进制 stdout）
+# 用法：validate_archive.py <archive> <strip 0|1> <target_manifest>
+# ============================================================
+validate_archive() {
+  local arc="$1" strip="$2" out="$3"
+  python3 - "$arc" "$strip" "$out" <<'PY_VALIDATE_ARCHIVE'
+import io, os, sys, tarfile, hashlib
+from pathlib import PurePosixPath
+
+arc, strip_s, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+strip = strip_s == "1"
+
+PROTECTED_PREFIXES = [
+    ".env", "backend/.env", "frontend/.env",
+    "backend/data", ".git",
+    "node_modules", "backend/node_modules", "frontend/node_modules",
+    "uploads", "backend/uploads", "public/uploads",
+]
+DB_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3")
+
+def fail(msg):
+    sys.stderr.write("ARCHIVE-REJECT: " + msg + "\n")
+    raise SystemExit(1)
+
+def normalize(name):
+    p = PurePosixPath(name)
+    if p.is_absolute():
+        fail("absolute path: %r" % name)
+    parts = [x for x in p.parts if x not in ("", ".")]
+    if any(x == ".." for x in parts):
+        fail("path traversal: %r" % name)
+    return parts
+
+def check_chars(parts, name):
+    for seg in parts:
+        for ch in seg:
+            o = ord(ch)
+            if o < 0x20 or o == 0x7f:
+                fail("control char in name: %r" % name)
+
+def protected(rel):
+    for pre in PROTECTED_PREFIXES:
+        if rel == pre or rel.startswith(pre + "/"):
+            return "protected-prefix:" + pre
+    if rel.startswith("backend/data/"):
+        low = rel.lower()
+        for suf in DB_SUFFIXES:
+            if low.endswith(suf):
+                return "protected-db"
+    return None
+
+try:
+    tf = tarfile.open(arc, "r:gz")
+except (tarfile.TarError, OSError, EOFError) as e:
+    fail("cannot open archive: %s" % e)
+
+files = {}          # logical path -> size
+dirs = set()
+seen = set()
+roots = set()
+strip_check = []
+
+with tf:
+    try:
+        members = tf.getmembers()
+    except (tarfile.TarError, OSError, EOFError) as e:
+        fail("cannot read members: %s" % e)
+
+    # 校验器只读取成员元数据与大小；内容完整性由后续 gzip/tar 解压与备份清单保证。
+    # 这里额外做一次完整流读取，以便在归档被截断时于解压前失败。
+    try:
+        for m in members:
+            if m.isfile():
+                f = tf.extractfile(m)
+                if f is None:
+                    fail("cannot extract member: %r" % m.name)
+                while f.read(1 << 20):
+                    pass
+    except (tarfile.TarError, OSError, EOFError) as e:
+        fail("corrupt or truncated archive: %s" % e)
+
+    for m in members:
+        if m.isdir():
+            kind = "D"
+        elif m.isfile():
+            kind = "F"
+        else:
+            fail("disallowed member type %r: %r" % (m.type, m.name))
+
+        parts = normalize(m.name)
+        if not parts:
+            if kind == "D":
+                continue        # 顶层 ./ 合法
+            fail("empty path: %r" % m.name)
+
+        check_chars(parts, m.name)
+        roots.add(parts[0])
+
+        if strip:
+            if len(parts) < 2:
+                if kind == "D":
+                    continue
+                fail("empty after strip: %r" % m.name)
+            parts = parts[1:]
+
+        rel = "/".join(parts)
+        if not rel:
+            fail("empty logical path: %r" % m.name)
+        if rel in seen:
+            fail("duplicate path after strip: %r" % rel)
+        seen.add(rel)
+        strip_check.append(rel)
+
+        bad = protected(rel)
+        if bad:
+            fail("%s -> %r" % (bad, rel))
+
+        if kind == "D":
+            dirs.add(rel)
+        else:
+            files[rel] = m.size
+
+# 单根校验：strip 时必须恰好一个顶层目录
+if strip:
+    if len(roots) != 1:
+        fail("multiple top-level roots: %r" % sorted(roots))
+else:
+    # 非 strip：必须是标准项目根（含 docker-compose.yml 与 backend/Dockerfile）
+    if "docker-compose.yml" not in files and "docker-compose.yml" not in dirs:
+        if len(roots) == 1:
+            # 可能是未识别的单根；交由调用方 strip 逻辑处理
+            pass
+
+# 父子冲突：文件 a 与 a/b 冲突；同名文件/目录冲突
+all_paths = set(files) | dirs
+for f in files:
+    parent = PurePosixPath(f).parent
+    while str(parent) not in ("", "."):
+        pa = str(parent)
+        if pa in files:
+            fail("file/dir conflict: %r is file but used as parent of %r" % (pa, f))
+        parent = parent.parent
+for d in dirs:
+    if d in files:
+        fail("same path is both file and dir: %r" % d)
+
+# 隐式父目录补齐为目录条目（确保清理时有依据）
+for f in list(files) + list(dirs):
+    parent = PurePosixPath(f).parent
+    while str(parent) not in ("", "."):
+        dirs.add(str(parent))
+        parent = parent.parent
+
+# 原子写出 TARGET：先写临时文件，成功后 rename
+tmp = out_path + ".tmp"
+with open(tmp, "wb") as fh:
+    for rel in sorted(files):
+        fh.write(b"F\t" + rel.encode("utf-8", "surrogateescape") + b"\0")
+    for rel in sorted(dirs):
+        if rel in files:
+            continue
+        fh.write(b"D\t" + rel.encode("utf-8", "surrogateescape") + b"\0")
+os.replace(tmp, out_path)
+print("ARCHIVE-OK: %d files, %d dirs" % (len(files), len(dirs)))
+PY_VALIDATE_ARCHIVE
+}
+
+# ============================================================
+# 逐级路径安全检查（lstat 语义，不跟随符号链接）
+# 参数：清单文件（NUL：类型\0路径\0...）
+# 返回 0 = 全部安全；1 = 发现不安全并打印
+# ============================================================
+check_target_paths() {
+  local manifest="$1" label="$2"
+  local kind rel cur part i
+  local -a parts
+  local bad=0
+
+  while IFS= read -r -d '' rec; do
+    [[ -z "$rec" ]] && continue
+    kind="${rec%%$'\t'*}"; rel="${rec#*$'\t'}"
+    [[ "$rec" == *$'\t'* ]] || { printf '[路径检查-%s] 记录格式非法：%s\n' "$label" "$rec" >&2; bad=1; continue; }
+    [[ -z "$rel" ]] && continue
+    case "$rel" in
+      /*) printf '[路径检查-%s] 绝对路径：%s\n' "$label" "$rel" >&2; bad=1; continue;;
+    esac
+    case "/$rel/" in
+      */../*) printf '[路径检查-%s] 路径穿越：%s\n' "$label" "$rel" >&2; bad=1; continue;;
+    esac
+
+    cur="$APP_DIR"
+    IFS='/' read -r -a parts <<< "$rel"
+    for ((i=0; i<${#parts[@]}; i++)); do
+      part="${parts[i]}"
+      [[ -z "$part" || "$part" == "." ]] && continue
+      cur="$cur/$part"
+      # 不跟随符号链接：使用 -L 判断
+      if [[ -L "$cur" ]]; then
+        printf '[路径检查-%s] 存在符号链接组件：%s\n' "$label" "$cur" >&2
+        bad=1; break
+      fi
+      if [[ -e "$cur" ]]; then
+        if (( i < ${#parts[@]} - 1 )); then
+          if [[ ! -d "$cur" ]]; then
+            printf '[路径检查-%s] 父组件不是目录：%s\n' "$label" "$cur" >&2
+            bad=1; break
+          fi
+        else
+          if [[ "$kind" == "F" && ( ! -f "$cur" || -L "$cur" ) ]]; then
+            printf '[路径检查-%s] 目标不是普通文件：%s\n' "$label" "$cur" >&2
+            bad=1; break
+          fi
+          if [[ "$kind" == "D" && ( ! -d "$cur" || -L "$cur" ) ]]; then
+            printf '[路径检查-%s] 目标不是目录：%s\n' "$label" "$cur" >&2
+            bad=1; break
+          fi
+        fi
+      else
+        break   # 该组件及以下不存在，后续由 tar 创建；已存在父级均安全
+      fi
+    done
+  done < "$manifest"
+
+  return "$bad"
+}
+
+# ============================================================
+# 生成 PRE 清单（部署前受管理范围的文件与目录）
+# ============================================================
+generate_pre_manifest() {
+  local out="$1"
+  local tmp="$out.tmp"
+  : > "$tmp"
+  # 排除受保护路径与备份目录（后者在 APP_DIR 外，天然不在范围）
+  while IFS= read -r -d '' kind && IFS= read -r -d '' rel; do
+    [[ -z "$rel" ]] && continue
+    is_protected_rel "$rel" && continue
+    # 统一为 F/D（find 的 %y 输出小写 f/d，TARGET 使用大写）
+    local k="F"
+    [[ "$kind" == "d" ]] && k="D"
+    printf '%s\t%s\0' "$k" "$rel" >> "$tmp"
+  done < <(cd "$APP_DIR" && find . -mindepth 1 -printf '%y\0%P\0' 2>/dev/null)
+  mv -f "$tmp" "$out"
+}
+
+# ============================================================
+# 计算 NEW = TARGET − PRE（NUL 分隔，按 类型+路径 复合键）
+# ============================================================
+generate_new_manifest() {
+  local pre="$1" target="$2" out_files="$3" out_dirs="$4"
+  local pre_sorted="${pre}.sorted" tgt_sorted="${target}.sorted"
+
+  LC_ALL=C sort -z "$pre" > "$pre_sorted"
+  LC_ALL=C sort -z "$target" > "$tgt_sorted"
+
+  comm -z -13 "$pre_sorted" "$tgt_sorted" > "$out_files"
+  # 拆分文件与目录（单字段记录 "类型<TAB>路径"）
+  : > "${out_files}.F"; : > "${out_files}.D"
+  while IFS= read -r -d '' rec; do
+    [[ -z "$rec" ]] && continue
+    local k="${rec%%$'\t'*}"
+    [[ "$rec" == *$'\t'* ]] || continue
+    local r="${rec#*$'\t'}"
+    if [[ "$k" == "F" ]]; then
+      printf '%s\0' "$r" >> "${out_files}.F"
+    else
+      printf '%s\0' "$r" >> "${out_files}.D"
+    fi
+  done < "$out_files"
+  mv -f "${out_files}.F" "$out_files"
+  mv -f "${out_files}.D" "$out_dirs"
+}
+
+# ============================================================
+# 备份清单：全量记录类型/大小/SHA256/路径
+# ============================================================
+generate_backup_manifest() {
+  local backup="$1" out="$2"
+  python3 - "$backup" "$out" <<'PY_BACKUP_MANIFEST'
+import sys, tarfile, hashlib
+
+backup, out_path = sys.argv[1], sys.argv[2]
+tmp = out_path + ".tmp"
+with tarfile.open(backup, "r:gz") as tf, open(tmp, "w", encoding="utf-8", newline="\n") as out:
+    seen = set()
+    for m in tf.getmembers():
+        name = m.name
+        while name.startswith("./"):
+            name = name[2:]
+        if not name:
+            continue
+        if name in seen:
+            raise SystemExit("备份包含重复路径：%r" % name)
+        seen.add(name)
+        if m.isdir():
+            out.write("D\t0\t-\t%s\n" % name)
+        elif m.isfile():
+            h = hashlib.sha256()
+            f = tf.extractfile(m)
+            if f is None:
+                raise SystemExit("无法读取备份成员：%r" % name)
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+            out.write("F\t%d\t%s\t%s\n" % (m.size, h.hexdigest(), name))
+        else:
+            raise SystemExit("备份包含不允许的成员类型：%r" % name)
+import os
+os.replace(tmp, out_path)
+print("BACKUP-MANIFEST-OK")
+PY_BACKUP_MANIFEST
+}
+
+# ============================================================
+# 恢复代码（含逐项核验、新增文件/目录清理）
+# ============================================================
+restore_code() {
+  local bad=0
+
+  [[ "$CODE_REPLACE_STARTED" == "1" ]] || { printf '[代码恢复] 未开始替换代码，无需恢复。\n' >&2; return 0; }
+  [[ "$CODE_RESTORED" == "1" ]] && { printf '[代码恢复] 已恢复过，跳过（幂等）。\n' >&2; return 0; }
+
+  if [[ "$CODE_BACKUP_READY" != "1" || ! -s "$CODE_BACKUP" ]]; then
+    printf '[代码恢复失败] 代码备份不可用：%s\n' "$CODE_BACKUP" >&2
+    return 1
+  fi
+
+  # 1) 恢复前路径检查
+  if ! check_target_paths "$BACKUP_MANIFEST_RESTORE" "恢复前"; then
+    printf '[代码恢复失败] 恢复前路径安全检查未通过。\n' >&2
+    return 1
+  fi
+
+  # 2) 从备份恢复（统一排除规则）
+  if ! tar -xzpf "$CODE_BACKUP" -C "$APP_DIR" \
+      --no-same-owner --no-same-permissions --no-overwrite-dir \
+      "${TAR_EXCLUDES[@]}" 2>/dev/null; then
+    printf '[代码恢复失败] tar 恢复未能完成。\n' >&2
+    return 1
+  fi
+
+  # 3) 逐项核验（类型/大小/SHA256）
+  if ! verify_restored ; then
+    printf '[代码恢复失败] 恢复后逐项核验未通过。\n' >&2
+    return 1
+  fi
+
+  # 4) 受保护数据前后一致
+  snapshot_protected "$PROTECTED_AFTER"
+  if ! diff -u "$PROTECTED_BEFORE" "$PROTECTED_AFTER" >/dev/null 2>&1; then
+    printf '[代码恢复失败] 受保护数据在恢复过程中发生变化。\n' >&2
+    bad=1
+  fi
+
+  # 5) 清理新增文件与目录
+  clean_new_files || bad=1
+  clean_new_dirs || bad=1
+
+  if [[ "$bad" -ne 0 ]]; then
+    return 1
+  fi
+
+  CODE_RESTORED=1
+  printf '[代码恢复成功] 代码目录已恢复到部署前状态，新增文件/目录清理完成。\n' >&2
+  return 0
+}
+
+# 逐项核验恢复结果
+verify_restored() {
+  local bad=0 kind size hash rel
+  while IFS=$'\t' read -r kind size hash rel; do
+    [[ -z "$rel" ]] && continue
+    case "$rel" in ./*) rel="${rel#./}";; esac
+    if [[ "$kind" == "D" ]]; then
+      if [[ ! -d "$APP_DIR/$rel" || -L "$APP_DIR/$rel" ]]; then
+        printf '[核验] 目录缺失或类型错误：%s\n' "$rel" >&2; bad=1
+      fi
+      continue
+    fi
+    if [[ ! -f "$APP_DIR/$rel" || -L "$APP_DIR/$rel" ]]; then
+      printf '[核验] 文件缺失或类型错误：%s\n' "$rel" >&2; bad=1; continue
+    fi
+    local actual_size actual_hash
+    actual_size="$(stat -c '%s' -- "$APP_DIR/$rel" 2>/dev/null || echo -1)"
+    actual_hash="$(sha256sum -- "$APP_DIR/$rel" 2>/dev/null | cut -d' ' -f1)"
+    if [[ "$actual_size" != "$size" ]]; then
+      printf '[核验] 大小不符：%s（期望 %s 实际 %s）\n' "$rel" "$size" "$actual_size" >&2; bad=1
+    fi
+    if [[ "$actual_hash" != "$hash" ]]; then
+      printf '[核验] SHA256 不符：%s\n' "$rel" >&2; bad=1
+    fi
+  done < "$BACKUP_MANIFEST"
+  return "$bad"
+}
+
+# 受保护数据快照（只记录 size/mtime/mode，不读取 .env 内容）
+snapshot_protected() {
+  local out="$1"
+  local tmp="$out.tmp"
+  : > "$tmp"
+  local p
+  for p in "${PROTECTED_PREFIXES[@]}"; do
+    if [[ -e "$APP_DIR/$p" ]]; then
+      while IFS= read -r -d '' meta && IFS= read -r -d '' rel; do
+        printf '%s\0%s\0' "$meta" "$rel" >> "$tmp"
+      done < <(cd "$APP_DIR" && find "$p" -mindepth 0 -printf '%y|%s|%T@|%m\0%P\0' 2>/dev/null)
+    fi
+  done
+  mv -f "$tmp" "$out"
+}
+
+# 清理新增普通文件
+clean_new_files() {
+  local deleted=0 skipped=0 failed=0 rel
+  local -a skipped_list=()
+  [[ -s "$NEW_FILES" ]] || { FILE_CLEAN_STATE="not_run"; return 0; }
+
+  while IFS= read -r -d '' rel; do
+    [[ -z "$rel" ]] && continue
+    case "$rel" in ''|/*) skipped_list+=("$rel:bad-format"); skipped=$((skipped+1)); continue;; esac
+    case "/$rel/" in */../*) skipped_list+=("$rel:dotdot"); skipped=$((skipped+1)); continue;; esac
+    is_protected_rel "$rel" && { skipped_list+=("$rel:protected"); skipped=$((skipped+1)); continue; }
+
+    local target="$APP_DIR/$rel"
+    if [[ -L "$target" ]]; then skipped_list+=("$rel:symlink"); skipped=$((skipped+1)); continue; fi
+    if [[ ! -e "$target" ]]; then continue; fi
+    if [[ ! -f "$target" ]]; then skipped_list+=("$rel:not-regular"); skipped=$((skipped+1)); continue; fi
+
+    # 删除前复核：逐级检查 + inode/size/mtime 比对
+    local real
+    real="$(readlink -f -- "$target" 2>/dev/null || true)"
+    if [[ -z "$real" || "$real" != "$APP_DIR"/* ]]; then
+      skipped_list+=("$rel:outside"); skipped=$((skipped+1)); continue
+    fi
+    local before after
+    before="$(stat -c '%i|%s|%Y' -- "$target" 2>/dev/null || true)"
+    if ! check_single_path "$rel"; then
+      skipped_list+=("$rel:recheck-failed"); skipped=$((skipped+1)); continue
+    fi
+    after="$(stat -c '%i|%s|%Y' -- "$target" 2>/dev/null || true)"
+    if [[ -z "$before" || "$before" != "$after" ]]; then
+      skipped_list+=("$rel:changed"); skipped=$((skipped+1)); continue
+    fi
+    if rm -f -- "$target"; then
+      deleted=$((deleted+1))
+    else
+      failed=$((failed+1))
+    fi
+  done < "$NEW_FILES"
+
+  printf '[清理-文件] 删除 %d，跳过 %d，失败 %d\n' "$deleted" "$skipped" "$failed" >&2
+  if (( ${#skipped_list[@]} > 0 )); then
+    printf '%s\n' "${skipped_list[@]}" > "${SKIPPED_LIST:-/dev/null}"
+    printf '[清理-文件] 保留项：\n' >&2
+    printf '  %s\n' "${skipped_list[@]}" >&2
+  fi
+  if [[ "$failed" -gt 0 ]]; then FILE_CLEAN_STATE="failure"; return 1; fi
+  if [[ "$skipped" -gt 0 ]]; then FILE_CLEAN_STATE="partial"; return 1; fi
+  FILE_CLEAN_STATE="success"; return 0
+}
+
+# 清理新增空目录（自底向上，仅 rmdir）
+clean_new_dirs() {
+  local deleted=0 skipped=0 failed=0 rel
+  local -a skipped_list=()
+  [[ -s "$NEW_DIRS" ]] || { DIR_CLEAN_STATE="not_run"; return 0; }
+
+  # 自底向上：路径越长越深
+  while IFS= read -r -d '' rel; do
+    [[ -z "$rel" ]] && continue
+    case "$rel" in ''|/*) skipped=$((skipped+1)); skipped_list+=("$rel:bad-format"); continue;; esac
+    is_protected_rel "$rel" && { skipped=$((skipped+1)); skipped_list+=("$rel:protected"); continue; }
+    local target="$APP_DIR/$rel"
+    if [[ -L "$target" ]]; then skipped=$((skipped+1)); skipped_list+=("$rel:symlink"); continue; fi
+    if [[ ! -d "$target" ]]; then continue; fi
+    # rmdir 只删空目录；非空则保留
+    if rmdir -- "$target" 2>/dev/null; then
+      deleted=$((deleted+1))
+    else
+      skipped=$((skipped+1)); skipped_list+=("$rel:non-empty")
+    fi
+  done < <(LC_ALL=C sort -z -r "$NEW_DIRS")
+
+  printf '[清理-目录] 删除 %d，跳过 %d\n' "$deleted" "$skipped" >&2
+  if (( ${#skipped_list[@]} > 0 )); then
+    printf '%s\n' "${skipped_list[@]}" >> "${SKIPPED_LIST:-/dev/null}"
+  fi
+  if [[ "$skipped" -gt 0 ]]; then DIR_CLEAN_STATE="partial"; return 1; fi
+  DIR_CLEAN_STATE="success"; return 0
+}
+
+# 单路径逐级检查（用于删除前复核）
+check_single_path() {
+  local rel="$1" cur="$APP_DIR" part i
+  local -a parts
+  IFS='/' read -r -a parts <<< "$rel"
+  for ((i=0; i<${#parts[@]}; i++)); do
+    part="${parts[i]}"
+    [[ -z "$part" || "$part" == "." ]] && continue
+    cur="$cur/$part"
+    [[ -L "$cur" ]] && return 1
+  done
+  [[ -f "$cur" && ! -L "$cur" ]]
+}
+
+# ============================================================
+# 容器回滚
+# ============================================================
+rollback_container() {
+  [[ "$DEPLOY_SUCCESS" != "1" ]] || return 0
+  if [[ "$CONTAINER_RB_REQUIRED" != "1" && "$CODE_RESTORE_REQUIRED" != "1" ]]; then
+    return 0
+  fi
+  [[ "$ROLLBACK_IN_PROGRESS" == "1" ]] && { printf '[回滚] 已在进行中。\n' >&2; return 1; }
+  ROLLBACK_IN_PROGRESS=1
+  ROLLBACK_RAN=1
+
+  # ---------- 1) 容器回滚 ----------
+  if [[ "$CONTAINER_RB_REQUIRED" == "1" ]]; then
+    printf '\n[自动回滚-容器] 正在恢复旧生产镜像...\n' >&2
+    local container_ok=1
+    if [[ -z "$OLD_IMAGE_ID" || -z "$OLD_IMAGE_REF" ]]; then
+      printf '[容器回滚失败] 缺少旧镜像 ID 或标签。\n' >&2; container_ok=0
+    elif ! docker image inspect "$OLD_IMAGE_ID" >/dev/null 2>&1; then
+      printf '[容器回滚失败] 旧镜像不存在。\n' >&2; container_ok=0
+    elif ! docker tag "$OLD_IMAGE_ID" "$OLD_IMAGE_REF"; then
+      printf '[容器回滚失败] 无法恢复旧镜像标签。\n' >&2; container_ok=0
+    elif ! compose up -d --no-deps --no-build backend; then
+      printf '[容器回滚失败] Compose 无法恢复旧容器。\n' >&2; container_ok=0
+    else
+      local restored_image
+      restored_image="$(docker inspect fsu-backend --format '{{.Image}}' 2>/dev/null || true)"
+      if [[ "$restored_image" != "$OLD_IMAGE_ID" ]]; then
+        printf '[容器回滚失败] 镜像 ID 不一致：%s\n' "${restored_image:-unknown}" >&2; container_ok=0
+      elif ! verify_running_backend "回滚后"; then
+        printf '[容器回滚失败] 回滚后挂载/环境变量/数据库校验未通过。\n' >&2; container_ok=0
+      fi
+    fi
+    if [[ "$container_ok" == "1" ]]; then
+      CONTAINER_RB_STATE="success"
+      printf '[容器回滚成功] 已恢复旧镜像并通过校验。\n' >&2
+    else
+      CONTAINER_RB_STATE="failure"
+    fi
+  else
+    CONTAINER_RB_STATE="not_run"
+    printf '[回滚] 本次未更新容器，跳过容器回滚。\n' >&2
+  fi
+
+  # ---------- 2) 代码恢复（独立于容器状态） ----------
+  if [[ "$CODE_RESTORE_REQUIRED" == "1" ]]; then
+    if restore_code; then
+      if [[ -n "${SKIPPED_LIST:-}" && -s "$SKIPPED_LIST" ]]; then
+        CODE_RESTORE_STATE="partial"
+      else
+        CODE_RESTORE_STATE="success"
+      fi
+    else
+      CODE_RESTORE_STATE="failure"
+    fi
+  else
+    CODE_RESTORE_STATE="not_run"
+  fi
+
+  # ---------- 3) 汇总 ----------
+  print_rollback_summary
+  local overall
+  overall="$(rollback_overall_state)"
+  case "$overall" in
+    success) return 0;;
+    failure) return 1;;
+    partial) return 2;;
+    *) return 1;;
+  esac
+}
+
+print_rollback_summary() {
+  printf '\n[回滚结果] 容器=%s 代码=%s 文件清理=%s 目录清理=%s\n' \
+    "$CONTAINER_RB_STATE" "$CODE_RESTORE_STATE" "$FILE_CLEAN_STATE" "$DIR_CLEAN_STATE" >&2
+}
+
+# 整体状态判定（与原型一致）
+rollback_overall_state() {
+  if [[ "$CONTAINER_RB_REQUIRED" != "1" && "$CODE_RESTORE_REQUIRED" != "1" ]]; then
+    echo "not_run"; return
+  fi
+  if [[ "$CONTAINER_RB_STATE" == "failure" || "$CODE_RESTORE_STATE" == "failure" \
+        || "$FILE_CLEAN_STATE" == "failure" || "$DIR_CLEAN_STATE" == "failure" ]]; then
+    echo "failure"; return
+  fi
+  if [[ "$CONTAINER_RB_STATE" == "partial" || "$CODE_RESTORE_STATE" == "partial" \
+        || "$FILE_CLEAN_STATE" == "partial" || "$DIR_CLEAN_STATE" == "partial" ]]; then
+    echo "partial"; return
+  fi
+  # 需要但未执行 → 失败
+  if [[ "$CONTAINER_RB_REQUIRED" == "1" && "$CONTAINER_RB_STATE" != "success" ]]; then echo "failure"; return; fi
+  if [[ "$CODE_RESTORE_REQUIRED" == "1" && "$CODE_RESTORE_STATE" != "success" ]]; then echo "failure"; return; fi
+  echo "success"
+}
+
+# ============================================================
+# EXIT trap
+# ============================================================
+on_exit() {
+  local rc=$?
+  local rb_rc=0
+
+  if [[ "$rc" -ne 0 && "$DEPLOY_SUCCESS" != "1" ]]; then
+    if [[ "$CONTAINER_RB_REQUIRED" == "1" || "$CODE_RESTORE_REQUIRED" == "1" ]]; then
+      rollback_container || rb_rc=$?
+    fi
+  fi
+
+  # 临时文件清理（不得覆盖退出码）
+  rm -f "${CONFIG_JSON:-}" "${MOUNTS_JSON:-}" "${ENV_JSON:-}" 2>/dev/null || true
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" && "$WORK_DIR" == /tmp/fsu-deploy-work.* ]]; then
+    # 只删除本脚本创建的已知文件，避免不受限 rm -rf
+    find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true
+    rmdir -- "$WORK_DIR" 2>/dev/null || true
+  fi
+
+  if [[ $rc -ne 0 ]]; then
+    printf '\n[部署中止] 退出码：%s\n' "$rc" >&2
+    if [[ "$ROLLBACK_RAN" != "1" ]]; then
+      printf '[回滚] 未执行（失败发生在代码替换/容器更新之前，无需回滚）。\n' >&2
+    else
+      case "$(rollback_overall_state)" in
+        success) printf '[回滚] 完全成功。\n' >&2;;
+        partial) printf '[回滚] 部分成功 —— 存在未处理项，见上方明细。\n' >&2;;
+        *) printf '[回滚] 失败 —— 请人工处理，保留现场。\n' >&2;;
+      esac
+    fi
+    [[ -f "$DB_BACKUP" ]] && printf '[数据库备份] %s\n' "$DB_BACKUP" >&2
+    [[ -f "$CODE_BACKUP" ]] && printf '[代码备份] %s\n' "$CODE_BACKUP" >&2
+    [[ -n "${BUILD_LOG:-}" && -f "$BUILD_LOG" ]] && printf '[构建日志] %s\n' "$BUILD_LOG" >&2
+    if [[ $DEPLOY_STARTED -eq 1 ]]; then
+      printf '[提示] 请查看：docker compose -f %s ps && docker logs --tail=100 fsu-backend\n' "$PROD_COMPOSE_FILE" >&2
+      printf '[提示] 不要删除或覆盖生产数据库。数据库结构迁移不可逆，回滚不会撤销。\n' >&2
+    fi
+  fi
+}
+trap on_exit EXIT
+
+# ============================================================
+# 参数与运行环境
+# ============================================================
+[[ -n "$ARCHIVE" ]] || die "请指定代码压缩包。用法：bash $0 /tmp/pt-deploy.tar.gz"
+[[ -f "$ARCHIVE" ]] || die "找不到代码压缩包：$ARCHIVE"
+ARCHIVE="$(readlink -f "$ARCHIVE")"
+
+[[ "$(id -u)" -eq 0 ]] || die "请使用 root 执行此脚本。"
+for cmd in docker python3 tar sha256sum flock mountpoint readlink sort comm find mktemp; do
+  command -v "$cmd" >/dev/null 2>&1 || die "缺少命令：$cmd"
+done
+
+# 能力探测（不能仅凭命令存在就认定兼容）
+python3 -c 'import tarfile, hashlib, sys; assert sys.version_info >= (3,6)' 2>/dev/null \
+  || die "python3 版本或 tarfile 不可用（需要 >= 3.6）"
+printf 'a\0' | sort -z >/dev/null 2>&1 || die "sort 不支持 -z"
+printf 'a\0' | comm -z -13 - - >/dev/null 2>&1 || die "comm 不支持 -z"
+find "$APP_DIR" -maxdepth 0 -printf '%P\n' >/dev/null 2>&1 || die "find 不支持 -printf"
+
+[[ -d "$APP_DIR" ]] || die "项目目录不存在：$APP_DIR（可用 FSU_APP_DIR 覆盖）"
+[[ -f "$COMPOSE_FILE" ]] || die "项目目录缺少 docker-compose.yml：$COMPOSE_FILE"
+
+cd "$APP_DIR"
+
+if [[ -n "${FSU_DATA_DIR:-}" && "$FSU_DATA_DIR" != "$PROD_DATA_DIR" ]]; then
+  die "FSU_DATA_DIR 必须为 $PROD_DATA_DIR，当前为：$FSU_DATA_DIR"
+fi
+export FSU_DATA_DIR="$PROD_DATA_DIR"
+
+unset COMPOSE_PROFILES COMPOSE_PROJECT_NAME 2>/dev/null || true
+unset COMPOSE_FILE 2>/dev/null || true
+PROD_COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
+
+exec 9>/var/lock/fsu-platform-deploy.lock
+flock -n 9 || die "另一个部署任务正在运行，请稍后再试。"
+
+# ============================================================
+# 生产数据目录前置检查
+# ============================================================
+log "检查生产数据盘与数据库"
+
+[[ ! -e "${APP_DIR}/.env" ]] || die "项目根目录存在 .env：${APP_DIR}/.env，拒绝部署。"
+mountpoint -q /data || die "/data 不是独立挂载点。"
+[[ -d "$PROD_DATA_DIR" ]] || die "生产数据目录不存在：$PROD_DATA_DIR"
+[[ ! -L "$PROD_DATA_DIR" ]] || die "生产数据目录不能是符号链接：$PROD_DATA_DIR"
+[[ -r "$PROD_DATA_DIR" && -x "$PROD_DATA_DIR" ]] || die "生产数据目录不可访问：$PROD_DATA_DIR"
+[[ -w "$PROD_DATA_DIR" ]] || die "生产数据目录不可写：$PROD_DATA_DIR"
+[[ -f "$PROD_DB" ]] || die "生产数据库不存在：$PROD_DB"
+[[ ! -L "$PROD_DB" ]] || die "生产数据库不能是符号链接：$PROD_DB"
+[[ -s "$PROD_DB" ]] || die "生产数据库大小为 0：$PROD_DB"
+
+printf '[数据目录] %s 属主：%s；fsu.db 大小：%s 字节\n' \
+  "$PROD_DATA_DIR" "$(stat -c '%U:%G' "$PROD_DATA_DIR" 2>/dev/null || echo unknown)" \
+  "$(stat -c '%s' "$PROD_DB" 2>/dev/null || echo unknown)"
+
+case "$(readlink -f "$PROD_DATA_DIR")" in
+  "$(readlink -f "$APP_DIR")"/backend/data) die "生产数据目录不能指向项目内 backend/data" ;;
+esac
+
+[[ -s "$ENV_FILE" ]] || die "缺少前端地图配置文件：$ENV_FILE"
+[[ -s "${APP_DIR}/backend/.env" ]] || die "缺少后端运行环境文件：${APP_DIR}/backend/.env"
+
+# ============================================================
+# 工作目录与清单
+# ============================================================
+WORK_DIR="$(mktemp -d /tmp/fsu-deploy-work.XXXXXX)"
+PRE_MANIFEST="$WORK_DIR/pre.manifest"
+TARGET_MANIFEST="$WORK_DIR/target.manifest"
+NEW_MANIFEST="$WORK_DIR/new.manifest"
+NEW_FILES="$WORK_DIR/new.files"
+NEW_DIRS="$WORK_DIR/new.dirs"
+BACKUP_MANIFEST="$WORK_DIR/backup.manifest"
+BACKUP_MANIFEST_RESTORE="$WORK_DIR/backup.restore.manifest"
+SKIPPED_LIST="$WORK_DIR/skipped.list"
+PROTECTED_BEFORE="$WORK_DIR/protected.before"
+PROTECTED_AFTER="$WORK_DIR/protected.after"
+KEY_HASHES="$WORK_DIR/key.hashes"
+
+# 统一 tar 排除规则（备份/恢复共用）
+TAR_EXCLUDES=(
+  --exclude='./.git'
+  --exclude='*/.git/*'
+  --exclude='./node_modules' --exclude='*/node_modules'
+  --exclude='./backend/data' --exclude='./backend/data/*'
+  --exclude='./frontend/.env' --exclude='./backend/.env' --exclude='./.env'
+  --exclude='./uploads' --exclude='./uploads/*'
+  --exclude='./backend/uploads' --exclude='./backend/uploads/*'
+  --exclude='./public/uploads' --exclude='./public/uploads/*'
+  --exclude='*.log'
+)
+
+# ============================================================
+# 归档校验（解压前全量检查）
+# ============================================================
+log "校验发布归档（全量结构检查）"
+
+# 先判断是否需要 strip：标准项目根（含 docker-compose.yml 且 backend/Dockerfile）
+STRIP_COMPONENTS=0
+if ! tar -tzf "$ARCHIVE" 2>/dev/null | awk -F/ '{print $1}' | grep -qx 'docker-compose.yml'; then
+  STRIP_COMPONENTS=1
+fi
+# 更可靠：由 Python 判断（见下），这里仅作初判
+if tar -tzf "$ARCHIVE" 2>/dev/null | sed 's|^\./||' | grep -qx 'docker-compose.yml'; then
+  STRIP_COMPONENTS=0
+else
+  STRIP_COMPONENTS=1
+fi
+
+validate_archive "$ARCHIVE" "$STRIP_COMPONENTS" "$TARGET_MANIFEST" \
+  || die "归档校验失败（存在不安全或非法成员），已在解压前终止。"
+
+if [[ "$STRIP_COMPONENTS" == "1" ]]; then
+  log "识别到单一顶层目录，将剥离一层。"
+else
+  log "识别到标准项目根，无需剥离。"
+fi
+
+# ============================================================
+# 备份
+# ============================================================
+# 备份目录安全检查（防止符号链接 / 非目录 / 路径被替换）：
+#   - 已存在且是符号链接 → 拒绝；
+#   - 已存在但不是目录 → 拒绝；
+#   - 不存在时创建，失败明确报错（不依赖 set -e 隐式处理）；
+#   - 创建后再次确认类型；
+#   - realpath 必须严格等于 /data/fsu-data/deploy-backups；
+#   - 不自动修改属主/权限，不删除/移动/覆盖已有内容。
+# ⚠️ 上述检查与后续写入之间仍存在理论竞态，普通 shell 无法彻底消除，
+#    依赖 /data 为独立挂载点、BACKUP_DIR 上级目录由 root 控制的前提。
+if [[ -L "$BACKUP_DIR" ]]; then
+  die "备份目录不能是符号链接：$BACKUP_DIR"
+fi
+if [[ -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ]]; then
+  die "备份路径存在但不是目录：$BACKUP_DIR"
+fi
+if [[ ! -e "$BACKUP_DIR" ]]; then
+  if ! mkdir -p -- "$BACKUP_DIR"; then
+    die "无法创建备份目录：$BACKUP_DIR"
+  fi
+fi
+if [[ -L "$BACKUP_DIR" || ! -d "$BACKUP_DIR" ]]; then
+  die "备份目录不是普通目录：$BACKUP_DIR"
+fi
+BACKUP_DIR_REAL="$(readlink -f -- "$BACKUP_DIR" 2>/dev/null || true)"
+if [[ -z "$BACKUP_DIR_REAL" || "$BACKUP_DIR_REAL" != "/data/fsu-data/deploy-backups" ]]; then
+  die "备份目录真实路径不符合预期：$BACKUP_DIR_REAL（必须为 /data/fsu-data/deploy-backups）"
+fi
+
+log "备份生产数据库并校验"
+python3 - "$DB_BACKUP" "$PROD_DB" <<'PY'
+import sqlite3, sys, os
+dst_path, src_path = sys.argv[1], sys.argv[2]
+src = sqlite3.connect(src_path, timeout=30)
+try:
+    dst = sqlite3.connect(dst_path, timeout=30)
+    try:
+        src.backup(dst)
+        result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+        if result != "ok":
+            raise SystemExit("数据库备份完整性检查失败：" + str(result))
+        tables = {r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        needed = {"users", "tenants", "devices", "sites"}
+        missing = needed - tables
+        if missing:
+            raise SystemExit("生产库缺少核心表，停止部署：" + ", ".join(sorted(missing)))
+        counts = {name: dst.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                  for name in sorted(needed)}
+        if any(counts[n] < 1 for n in ("users", "tenants", "devices")):
+            raise SystemExit("生产库核心数据为空，停止部署：" + str(counts))
+        print("备份完整性：ok；核心表记录数：" + str(counts))
+    finally:
+        dst.close()
+finally:
+    src.close()
+if not os.path.isfile(dst_path) or os.path.getsize(dst_path) == 0:
+    raise SystemExit("数据库备份文件不存在或为空")
+PY
+
+log "备份当前项目代码（统一排除规则）"
+if ! tar -czf "$CODE_BACKUP" "${TAR_EXCLUDES[@]}" -C "$APP_DIR" .; then
+  die "代码备份创建失败，未开始替换代码。"
+fi
+if [[ ! -s "$CODE_BACKUP" ]]; then
+  die "代码备份为空，未开始替换代码。"
+fi
+CODE_BACKUP_READY=1
+
+log "生成代码备份清单（类型/大小/SHA256）"
+generate_backup_manifest "$CODE_BACKUP" "$BACKUP_MANIFEST" || die "备份清单生成失败。"
+
+# 恢复前检查用的路径清单（从备份清单提取）
+python3 - "$BACKUP_MANIFEST" "$BACKUP_MANIFEST_RESTORE" <<'PY_PREP_RESTORE'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, encoding="utf-8") as f, open(dst, "wb") as out:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        kind, size, h, rel = line.split("\t", 3)
+        out.write(kind.encode() + b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+print("RESTORE-MANIFEST-OK")
+PY_PREP_RESTORE
+
+# ============================================================
+# PRE / NEW 清单
+# ============================================================
+log "生成部署前清单（PRE）"
+generate_pre_manifest "$PRE_MANIFEST" || die "PRE 清单生成失败。"
+
+log "计算本次发布新增内容（NEW = TARGET - PRE）"
+generate_new_manifest "$PRE_MANIFEST" "$TARGET_MANIFEST" "$NEW_MANIFEST" "$NEW_DIRS" \
+  || die "NEW 清单计算失败。"
+
+# NEW 中不得出现受保护路径（第二道防线）
+while IFS= read -r -d '' rel; do
+  [[ -z "$rel" ]] && continue
+  if is_protected_rel "$rel"; then
+    die "NEW 清单包含受保护路径：$rel"
+  fi
+done < "$NEW_FILES"
+
+log "受保护数据快照（恢复前）"
+snapshot_protected "$PROTECTED_BEFORE"
+
+# ============================================================
+# 解压前路径安全检查
+# ============================================================
+log "检查目标路径（解压前）"
+check_target_paths "$TARGET_MANIFEST" "解压前" \
+  || die "目标路径存在符号链接/类型异常，拒绝解压（fail-closed）。"
+
+# ============================================================
+# 解压
+# ============================================================
+CODE_REPLACE_STARTED=1
+CODE_RESTORE_REQUIRED=1
+log "解压新代码（已记录替换开始，失败将自动恢复代码目录）"
+if ! tar -xzf "$ARCHIVE" -C "$APP_DIR" --strip-components="$STRIP_COMPONENTS" \
+    --no-same-owner --no-same-permissions --no-overwrite-dir; then
+  die "解压新代码失败，准备恢复代码目录。"
+fi
+cd "$APP_DIR"
+
+log "检查目标路径（解压后）"
+check_target_paths "$TARGET_MANIFEST" "解压后" \
+  || die "解压后目标路径异常（可能发生并发替换），准备恢复。"
+
+[[ -s "$ENV_FILE" ]] || die "更新后 frontend/.env 不存在或为空。"
+[[ -s "${APP_DIR}/backend/.env" ]] || die "更新后 backend/.env 不存在或为空。"
+[[ -s "${APP_DIR}/backend/Dockerfile" ]] || die "更新后缺少 backend/Dockerfile。"
+
+for arg in REACT_APP_AMAP_KEY REACT_APP_AMAP_SECURITY_CODE; do
+  grep -Eq "^[[:space:]]*ARG[[:space:]]+$arg([=[:space:]]|$)" "${APP_DIR}/backend/Dockerfile" \
+    || die "Dockerfile 缺少构建参数 ARG $arg。"
+  grep -Eq "^[[:space:]]*ENV[[:space:]]+$arg=" "${APP_DIR}/backend/Dockerfile" \
+    || die "Dockerfile 缺少构建环境变量 ENV $arg。"
+done
+
+# ============================================================
+# Compose 解析检查
+# ============================================================
+log "检查 Docker Compose 解析结果"
+CONFIG_JSON="$(mktemp /tmp/fsu-compose-config.XXXXXX.json)"
+compose config --format json > "$CONFIG_JSON" || die "Compose 配置解析失败。"
+verify_compose_config "$CONFIG_JSON" \
+  || die "Compose 解析检查未通过，禁止继续部署。"
+rm -f "$CONFIG_JSON"; CONFIG_JSON=""
+
+# ============================================================
+# 旧镜像保护
+# ============================================================
+log "记录当前生产容器镜像，建立回滚保护"
+CURRENT_RUNNING="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
+[[ "$CURRENT_RUNNING" == "true" ]] || die "当前生产容器未运行，拒绝继续部署。"
+
+OLD_IMAGE_ID="$(docker inspect fsu-backend --format '{{.Image}}' 2>/dev/null || true)"
+OLD_IMAGE_REF="$(docker inspect fsu-backend --format '{{.Config.Image}}' 2>/dev/null || true)"
+[[ "$OLD_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "无法确认当前生产镜像 ID。"
+[[ -n "$OLD_IMAGE_REF" && "$OLD_IMAGE_REF" != "<none>:<none>" ]] || die "无法确认当前生产镜像标签。"
+
+ROLLBACK_TAG="fsu-platform-backend:rollback-${STAMP}"
+docker tag "$OLD_IMAGE_ID" "$ROLLBACK_TAG" || die "创建回滚镜像标签失败。"
+ROLLBACK_IMAGE_ID="$(docker image inspect "$ROLLBACK_TAG" --format '{{.Id}}' 2>/dev/null || true)"
+[[ "$ROLLBACK_IMAGE_ID" == "$OLD_IMAGE_ID" ]] || die "回滚标签镜像 ID 不一致。"
+log "旧生产镜像保护完成：$ROLLBACK_TAG"
+
+# ============================================================
+# 构建
+# ============================================================
+log "开始构建 backend 镜像"
+DEPLOY_STARTED=1
+BUILD_LOG="${BACKUP_DIR}/docker-build-${STAMP}.log"
+
+set +e
+compose --progress plain build backend 2>&1 | tee "$BUILD_LOG"
+PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+BUILD_RC="${PIPE_STATUS[0]:-1}"
+TEE_RC="${PIPE_STATUS[1]:-1}"
+
+if [[ "$BUILD_RC" -ne 0 ]]; then
+  printf '\n[构建失败] Docker build 退出码：%s\n' "$BUILD_RC" >&2
+  printf '[构建日志] %s\n' "$BUILD_LOG" >&2
+  tail -n 120 "$BUILD_LOG" >&2 || true
+  die "Docker 镜像构建失败。"
+fi
+[[ "$TEE_RC" -eq 0 ]] || die "构建日志写入失败（tee 退出码：$TEE_RC）。"
+
+# ============================================================
+# 启动 + 校验
+# ============================================================
+log "Docker 镜像构建成功，更新 backend 容器"
+UP_ATTEMPTED=1
+CONTAINER_RB_REQUIRED=1
+if ! compose up -d --no-deps backend; then
+  die "容器启动失败（compose up 返回非 0），准备自动回滚。"
+fi
+
+log "检查容器运行状态"
+RUNNING="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
+[[ "$RUNNING" == "true" ]] || die "fsu-backend 容器未处于运行状态。"
+
+log "等待 backend 容器健康检查通过（最长约 120 秒）"
+HEALTHY=0
+for ((i=1; i<=60; i++)); do
+  HEALTH_STATUS="$(docker inspect fsu-backend --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' 2>/dev/null || true)"
+  case "$HEALTH_STATUS" in
+    healthy) HEALTHY=1; log "容器健康检查通过。"; break;;
+    unhealthy) die "容器健康检查失败，准备自动回滚。";;
+    no-healthcheck)
+      RUNNING="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
+      [[ "$RUNNING" == "true" ]] || die "容器未配置健康检查且当前未运行。"
+      HEALTHY=1; log "容器未配置 Docker healthcheck，已确认运行状态。"; break;;
+    starting) ;;
+    *) log "等待容器健康状态：${HEALTH_STATUS:-未知}（${i}/60）";;
+  esac
+  sleep 2
+done
+[[ "$HEALTHY" == "1" ]] || die "等待容器健康检查超时，准备自动回滚。"
+
+log "严格校验容器实际挂载、环境变量与数据库文件"
+MOUNTS_JSON="$(mktemp /tmp/fsu-mounts.XXXXXX.json)"
+ENV_JSON="$(mktemp /tmp/fsu-env.XXXXXX.json)"
+verify_running_backend "部署后" || die "容器实际挂载/环境变量校验未通过，准备自动回滚。"
+rm -f "$MOUNTS_JSON" "$ENV_JSON"; MOUNTS_JSON=""; ENV_JSON=""
+
+log "再次检查生产数据库完整性和关键数据"
+python3 - "$PROD_DB" <<'PY'
+import sqlite3, sys
+p = sys.argv[1]
+con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
+try:
+    result = con.execute("PRAGMA integrity_check").fetchone()[0]
+    if result != "ok":
+        raise SystemExit("生产数据库完整性检查失败：" + str(result))
+    counts = {t: con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+              for t in ("users", "tenants", "devices", "sites")}
+    if any(counts[t] < 1 for t in ("users", "tenants", "devices")):
+        raise SystemExit("生产库关键数据为空：" + str(counts))
+    print("生产库完整性：ok；关键表记录数：" + str(counts))
+finally:
+    con.close()
+PY
+
+DEPLOY_SUCCESS=1
+log "部署完成"
+echo "本次旧生产镜像回滚标签：$ROLLBACK_TAG"
+echo "注意：自动回滚会同时恢复旧镜像/容器与部署前代码，但不会逆转数据库结构迁移。"
+
+echo "容器状态："
+compose ps
+echo
+echo "最近启动日志："
+docker logs --tail=60 fsu-backend 2>&1 || true
+echo
+echo "数据库备份：$DB_BACKUP"
+echo "代码备份：$CODE_BACKUP"
+echo "请登录后台确认租户、设备和地图显示正常。"
