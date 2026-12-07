@@ -13,9 +13,12 @@ services:
       - "3001:3001"   # HTTP：前端页面 + API（单端口，cpolar 一个地址即可访问平台）
       - "1883:1883"   # 内置 MQTT Broker（设备接入）
     volumes:
-      # 本地开发默认使用 ./backend/data；生产环境由部署脚本设置 FSU_DATA_DIR=/data/fsu-data。
+      # 数据目录必须显式提供，未设置或为空时 Compose 直接报错 —— 不再回落到
+      # ./backend/data，避免部署后静默使用错误数据库（页面“看起来数据丢失”）。
+      #   生产：FSU_DATA_DIR=/data/fsu-data（deploy.sh 已 export）
+      #   本地 Docker 开发：见 docker-compose.dev.yml + docker/dev.env.example
       # 容器内统一挂载到 /app/data。
-      - ${FSU_DATA_DIR:-./backend/data}:/app/data
+      - "${FSU_DATA_DIR:?FSU_DATA_DIR 未设置：生产必须为 /data/fsu-data；本地 Docker 开发请使用 docker-compose.dev.yml + docker/dev.env（参考 docker/dev.env.example）}:/app/data"
     # 应用配置的唯一来源：backend/.env（服务器上已存在的生产配置文件）
     # MQTT_USERNAME / MQTT_PASSWORD / MQTT_ALLOW_ANONYMOUS / JWT_SECRET /
     # ADMIN_INITIAL_* / OFFLINE_THRESHOLD / DATA_* 等一律从该文件读取，
@@ -26,7 +29,16 @@ services:
       - ./backend/.env
     environment:
       # ===== 以下为容器内部固定值：与挂载点/端口映射强绑定，必须固定 =====
+      # 生产固定 production，**不允许 shell 环境变量覆盖**（NODE_ENV=... 是字面量，
+      # 不经过插值）。本地 Docker 开发由 docker-compose.dev.yml 显式覆盖为 development。
+      # 注意：不要改成 ${NODE_ENV:-production}，否则部署 shell 里的 NODE_ENV 会漏进生产容器。
       - NODE_ENV=production
+      # 数据目录自证：与上面 /app/data 的数据卷使用**同一个** FSU_DATA_DIR 插值
+      # （Compose 只解析一次，两者不可能不一致）。仅供后端启动自检判断
+      # “是否被配置成生产目录”，**不能**代替部署脚本的 docker inspect 实际挂载检查。
+      - FSU_DATA_SOURCE=${FSU_DATA_DIR}
+      # 本地开发放行标记：基础（生产）配置保持为空；仅 docker-compose.dev.yml 会设置。
+      - FSU_ALLOW_LOCAL_DATA_DIR=${FSU_ALLOW_LOCAL_DATA_DIR:-}
       # 容器内监听端口，必须与上面 ports 的 3001:3001 一致
       - PORT=3001
       # 容器内数据库路径固定为 /app/data，宿主机路径由 FSU_DATA_DIR 决定。

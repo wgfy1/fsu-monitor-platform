@@ -16,7 +16,7 @@ import {
   warnIfUsingDevMqttCredentials,
 } from './utils/mqttCredentials';
 import { assertJwtSecretConfigured } from './utils/jwt';
-import { getEnvironmentMode } from './env';
+import { assertDataDirectorySafe, getEnvironmentMode } from './env';
 // 平台主动校时（协议 4.8）：依赖注入 + 统一调度器
 import { initNtpSync, startNtpScheduler, stopNtpScheduler } from './protocols/fsu';
 import NtpConfigService from './services/ntpConfigService';
@@ -74,6 +74,10 @@ async function startServices(): Promise<void> {
   try {
     assertMqttCredentialsConfigured();
     assertJwtSecretConfigured();
+    // 数据目录自检（二次确认）：真正的第一道检查已在 './env' 模块求值阶段执行，
+    // 保证早于 database 单例创建；这里再次调用以便与其他自检共用统一的失败输出。
+    // 只读判断，不创建目录/数据库，不执行迁移。
+    assertDataDirectorySafe();
     warnIfUsingDevMqttCredentials();
   } catch (err: any) {
     console.error(err?.message || err);

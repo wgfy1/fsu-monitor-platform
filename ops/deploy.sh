@@ -410,12 +410,13 @@ with tf:
 if strip:
     if len(roots) != 1:
         fail("multiple top-level roots: %r" % sorted(roots))
-else:
-    # 非 strip：必须是标准项目根（含 docker-compose.yml 与 backend/Dockerfile）
-    if "docker-compose.yml" not in files and "docker-compose.yml" not in dirs:
-        if len(roots) == 1:
-            # 可能是未识别的单根；交由调用方 strip 逻辑处理
-            pass
+
+# 必要文件校验（解压前）：基于**已规范化 + strip 后**的 files/dirs 集合，
+# 而不是原始归档成员名或文件名后缀。缺任一文件即拒绝整个归档。
+REQUIRED_FILES = ("docker-compose.yml", "backend/Dockerfile")
+for req in REQUIRED_FILES:
+    if req not in files:
+        fail("required file missing after normalization/strip: %r" % req)
 
 # 父子冲突：文件 a 与 a/b 冲突；同名文件/目录冲突
 all_paths = set(files) | dirs
@@ -516,17 +517,56 @@ check_target_paths() {
 generate_pre_manifest() {
   local out="$1"
   local tmp="$out.tmp"
-  : > "$tmp"
-  # 排除受保护路径与备份目录（后者在 APP_DIR 外，天然不在范围）
+  local count=0 find_rc=0 line
+
+  # 干净起点：旧临时文件不得参与本次生成
+  rm -f -- "$tmp" || return 1
+  : > "$tmp" || return 1
+
+  # find 的退出码必须被捕获（进程替换 <(...) 会吞掉它，因此先落盘再判断）。
+  # stderr 丢弃不影响判定：失败与否由 find 的退出码体现，不依赖错误文本。
+  local raw="$out.raw"
+  rm -f -- "$raw" || return 1
+  if ! ( cd "$APP_DIR" && find . -mindepth 1 -printf '%y\0%P\0' ) > "$raw" 2>/dev/null; then
+    find_rc=1
+  fi
+
+  if [[ "$find_rc" -ne 0 ]]; then
+    printf '[PRE] find 遍历失败，拒绝继续（不能把空清单当成功）\n' >&2
+    rm -f -- "$tmp" "$raw"
+    return 1
+  fi
+
+  # 按 NUL 成对读取（%y + %P）。条目数必须成对，否则视为输出异常。
   while IFS= read -r -d '' kind && IFS= read -r -d '' rel; do
     [[ -z "$rel" ]] && continue
     is_protected_rel "$rel" && continue
     # 统一为 F/D（find 的 %y 输出小写 f/d，TARGET 使用大写）
     local k="F"
     [[ "$kind" == "d" ]] && k="D"
-    printf '%s\t%s\0' "$k" "$rel" >> "$tmp"
-  done < <(cd "$APP_DIR" && find . -mindepth 1 -printf '%y\0%P\0' 2>/dev/null)
-  mv -f "$tmp" "$out"
+    if ! printf '%s\t%s\0' "$k" "$rel" >> "$tmp"; then
+      printf '[PRE] 写入临时清单失败\n' >&2
+      rm -f -- "$tmp" "$raw"
+      return 1
+    fi
+    count=$((count + 1))
+  done < "$raw"
+
+  rm -f -- "$raw"
+
+  # 空 PRE 一律视为失败：正常项目至少有 docker-compose.yml / backend/ 等。
+  # 这防止"APP_DIR 不可读 / find 异常静默"导致 NEW = 整个 TARGET 的误删。
+  if [[ "$count" -eq 0 ]]; then
+    printf '[PRE] 清单为空（APP_DIR 不可读或 find 异常），拒绝继续\n' >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+
+  if ! mv -f -- "$tmp" "$out"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  return 0
 }
 
 # ============================================================
@@ -535,26 +575,59 @@ generate_pre_manifest() {
 generate_new_manifest() {
   local pre="$1" target="$2" out_files="$3" out_dirs="$4"
   local pre_sorted="${pre}.sorted" tgt_sorted="${target}.sorted"
+  local merge_tmp="${out_files}.merge"
+  local f_tmp="${out_files}.part" d_tmp="${out_dirs}.part"
+  local rc=0 rec k r
 
-  LC_ALL=C sort -z "$pre" > "$pre_sorted"
-  LC_ALL=C sort -z "$target" > "$tgt_sorted"
+  # 每一步显式检查返回码：本函数常在 || die 上下文中执行，set -e 被抑制，
+  # 裸命令失败不会中止，必须自行捕获，否则会静默产出空清单。
+  # 所有中间产物先写临时文件，全部成功后才原子替换为最终清单；
+  # 任一失败：清理全部中间文件与最终文件，绝不留下看似有效的空清单。
+  rm -f -- "$pre_sorted" "$tgt_sorted" "$merge_tmp" "$f_tmp" "$d_tmp" \
+           "$out_files" "$out_dirs" || true
 
-  comm -z -13 "$pre_sorted" "$tgt_sorted" > "$out_files"
+  if [[ "$rc" -eq 0 ]]; then
+    LC_ALL=C sort -z "$pre" > "$pre_sorted" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    LC_ALL=C sort -z "$target" > "$tgt_sorted" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    comm -z -13 "$pre_sorted" "$tgt_sorted" > "$merge_tmp" || rc=1
+  fi
   # 拆分文件与目录（单字段记录 "类型<TAB>路径"）
-  : > "${out_files}.F"; : > "${out_files}.D"
-  while IFS= read -r -d '' rec; do
-    [[ -z "$rec" ]] && continue
-    local k="${rec%%$'\t'*}"
-    [[ "$rec" == *$'\t'* ]] || continue
-    local r="${rec#*$'\t'}"
-    if [[ "$k" == "F" ]]; then
-      printf '%s\0' "$r" >> "${out_files}.F"
-    else
-      printf '%s\0' "$r" >> "${out_files}.D"
-    fi
-  done < "$out_files"
-  mv -f "${out_files}.F" "$out_files"
-  mv -f "${out_files}.D" "$out_dirs"
+  if [[ "$rc" -eq 0 ]]; then
+    : > "$f_tmp" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    : > "$d_tmp" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    while IFS= read -r -d '' rec; do
+      [[ -z "$rec" ]] && continue
+      k="${rec%%$'\t'*}"
+      [[ "$rec" == *$'\t'* ]] || continue
+      r="${rec#*$'\t'}"
+      if [[ "$k" == "F" ]]; then
+        printf '%s\0' "$r" >> "$f_tmp" || { rc=1; break; }
+      else
+        printf '%s\0' "$r" >> "$d_tmp" || { rc=1; break; }
+      fi
+    done < "$merge_tmp" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    mv -f -- "$f_tmp" "$out_files" || rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    mv -f -- "$d_tmp" "$out_dirs" || rc=1
+  fi
+
+  rm -f -- "$pre_sorted" "$tgt_sorted" "$merge_tmp" || true
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f -- "$f_tmp" "$d_tmp" "$out_files" "$out_dirs" || true
+    return 1
+  fi
+  return 0
 }
 
 # ============================================================
@@ -631,21 +704,54 @@ restore_code() {
   fi
 
   # 4) 受保护数据前后一致
-  snapshot_protected "$PROTECTED_AFTER"
-  if ! diff -u "$PROTECTED_BEFORE" "$PROTECTED_AFTER" >/dev/null 2>&1; then
+  # PRE/POST 两份快照都必须有效：任一缺失或生成失败即判 failure，
+  # 不得继续用 diff 得出"数据未变化"（缺失基线时 diff 结果无意义）。
+  if [[ ! -s "$PROTECTED_BEFORE" ]]; then
+    printf '[代码恢复失败] 部署前受保护数据快照缺失或为空，无法比对。\n' >&2
+    bad=1
+  elif ! snapshot_protected "$PROTECTED_AFTER"; then
+    printf '[代码恢复失败] 恢复后受保护数据快照无法生成（不能当作一致）。\n' >&2
+    bad=1
+  elif ! diff -u "$PROTECTED_BEFORE" "$PROTECTED_AFTER" >/dev/null 2>&1; then
     printf '[代码恢复失败] 受保护数据在恢复过程中发生变化。\n' >&2
     bad=1
   fi
 
   # 5) 清理新增文件与目录
-  clean_new_files || bad=1
-  clean_new_dirs || bad=1
+  #
+  # 区分两类结果（不得混为一谈）：
+  #   - 清理 failure   → 真正的失败（rm/rmdir 执行出错），代码恢复必须判为失败；
+  #   - 清理 partial   → 有若干条目因"无法确认安全"被保留（状态已写入
+  #                      FILE_CLEAN_STATE/DIR_CLEAN_STATE 的 partial），
+  #                      代码本身已成功恢复，**不得**判为恢复失败。
+  # 两者都写在状态变量里，由 rollback_overall_state 汇总为 failure / partial。
+  local clean_failed=0 clean_partial=0
+  # 显式捕获返回码：不依赖调用方处于 || 上下文（否则 set -e 会在捕获前退出）
+  local f_rc=0
+  clean_new_files || f_rc=$?
+  case "$f_rc" in
+    0) ;;
+    2) clean_partial=1 ;;
+    *) clean_failed=1 ;;
+  esac
+  local d_rc=0
+  clean_new_dirs || d_rc=$?
+  case "$d_rc" in
+    0) ;;
+    2) clean_partial=1 ;;
+    *) clean_failed=1 ;;
+  esac
 
-  if [[ "$bad" -ne 0 ]]; then
+  if [[ "$clean_failed" -ne 0 || "$bad" -ne 0 ]]; then
     return 1
   fi
 
   CODE_RESTORED=1
+  if [[ "$clean_partial" -ne 0 ]]; then
+    printf '[代码恢复完成] 代码已恢复，但有部分新增文件/目录因无法确认安全而被保留（见上方保留项）。\n' >&2
+    return 2
+  fi
+
   printf '[代码恢复成功] 代码目录已恢复到部署前状态，新增文件/目录清理完成。\n' >&2
   return 0
 }
@@ -679,19 +785,55 @@ verify_restored() {
 }
 
 # 受保护数据快照（只记录 size/mtime/mode，不读取 .env 内容）
+# 返回码：0=成功；1=find/写入/原子替换任一失败。
+# 失败时不产出快照并清理临时文件，调用方不得把"缺失/空快照"当作有效基线。
 snapshot_protected() {
   local out="$1"
   local tmp="$out.tmp"
-  : > "$tmp"
+  local raw="$out.raw"
   local p
+
+  # APP_DIR 不可用时不得产出空快照：空对空的 diff 会被误判为"受保护数据未变化"。
+  if [[ ! -d "$APP_DIR" ]]; then
+    printf '[快照] 项目目录不存在或不是目录：%s\n' "$APP_DIR" >&2
+    return 1
+  fi
+
+  rm -f -- "$tmp" "$raw" || return 1
+  : > "$tmp" || return 1
+
   for p in "${PROTECTED_PREFIXES[@]}"; do
-    if [[ -e "$APP_DIR/$p" ]]; then
-      while IFS= read -r -d '' meta && IFS= read -r -d '' rel; do
-        printf '%s\0%s\0' "$meta" "$rel" >> "$tmp"
-      done < <(cd "$APP_DIR" && find "$p" -mindepth 0 -printf '%y|%s|%T@|%m\0%P\0' 2>/dev/null)
+    [[ -e "$APP_DIR/$p" ]] || continue
+
+    # find 的退出码必须显式捕获：进程替换 <(...) 会吞掉失败退出码，
+    # 从而留下"空/残缺但看似有效"的快照。先落盘再判断，失败即整体作废。
+    if ! ( cd "$APP_DIR" && find "$p" -mindepth 0 -printf '%y|%s|%T@|%m\0%P\0' ) > "$raw" 2>/dev/null; then
+      printf '[快照] find 遍历失败：%s\n' "$p" >&2
+      rm -f -- "$tmp" "$raw"
+      return 1
+    fi
+    if ! cat -- "$raw" >> "$tmp"; then
+      printf '[快照] 写入快照失败：%s\n' "$out" >&2
+      rm -f -- "$tmp" "$raw"
+      return 1
     fi
   done
-  mv -f "$tmp" "$out"
+  rm -f -- "$raw"
+
+  # 空快照不得当作成功：受保护路径一个都不存在时无法证明"数据未变化"，
+  # 且空对空 diff 会恒等，必须显式拒绝，避免把无效基线当成有效结果。
+  if [[ ! -s "$tmp" ]]; then
+    printf '[快照] 快照为空（未找到任何受保护路径），拒绝作为有效基线：%s\n' "$out" >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+
+  if ! mv -f -- "$tmp" "$out"; then
+    printf '[快照] 原子替换失败：%s\n' "$out" >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+  return 0
 }
 
 # 清理新增普通文件
@@ -739,8 +881,9 @@ clean_new_files() {
     printf '[清理-文件] 保留项：\n' >&2
     printf '  %s\n' "${skipped_list[@]}" >&2
   fi
+  # 返回码语义：0=success，2=partial（有保留项但非失败），1=failure（rm 出错）
   if [[ "$failed" -gt 0 ]]; then FILE_CLEAN_STATE="failure"; return 1; fi
-  if [[ "$skipped" -gt 0 ]]; then FILE_CLEAN_STATE="partial"; return 1; fi
+  if [[ "$skipped" -gt 0 ]]; then FILE_CLEAN_STATE="partial"; return 2; fi
   FILE_CLEAN_STATE="success"; return 0
 }
 
@@ -770,7 +913,8 @@ clean_new_dirs() {
   if (( ${#skipped_list[@]} > 0 )); then
     printf '%s\n' "${skipped_list[@]}" >> "${SKIPPED_LIST:-/dev/null}"
   fi
-  if [[ "$skipped" -gt 0 ]]; then DIR_CLEAN_STATE="partial"; return 1; fi
+  # 返回码语义：0=success，2=partial（非空目录等被保留），1=failure
+  if [[ "$skipped" -gt 0 ]]; then DIR_CLEAN_STATE="partial"; return 2; fi
   DIR_CLEAN_STATE="success"; return 0
 }
 
@@ -833,16 +977,17 @@ rollback_container() {
   fi
 
   # ---------- 2) 代码恢复（独立于容器状态） ----------
+  # restore_code 返回码：0=完全成功，2=代码已恢复但有保留项（partial），其他=失败。
+  # 不得用 SKIPPED_LIST 反推 partial —— 保留项也可能来自清理阶段之外。
   if [[ "$CODE_RESTORE_REQUIRED" == "1" ]]; then
-    if restore_code; then
-      if [[ -n "${SKIPPED_LIST:-}" && -s "$SKIPPED_LIST" ]]; then
-        CODE_RESTORE_STATE="partial"
-      else
-        CODE_RESTORE_STATE="success"
-      fi
-    else
-      CODE_RESTORE_STATE="failure"
-    fi
+    # 显式捕获返回码：不依赖调用方处于 || 上下文（否则 set -e 会在捕获前退出）
+    local restore_rc=0
+    restore_code || restore_rc=$?
+    case "$restore_rc" in
+      0) CODE_RESTORE_STATE="success" ;;
+      2) CODE_RESTORE_STATE="partial" ;;
+      *) CODE_RESTORE_STATE="failure" ;;
+    esac
   else
     CODE_RESTORE_STATE="not_run"
   fi
@@ -1137,7 +1282,7 @@ log "生成部署前清单（PRE）"
 generate_pre_manifest "$PRE_MANIFEST" || die "PRE 清单生成失败。"
 
 log "计算本次发布新增内容（NEW = TARGET - PRE）"
-generate_new_manifest "$PRE_MANIFEST" "$TARGET_MANIFEST" "$NEW_MANIFEST" "$NEW_DIRS" \
+generate_new_manifest "$PRE_MANIFEST" "$TARGET_MANIFEST" "$NEW_FILES" "$NEW_DIRS" \
   || die "NEW 清单计算失败。"
 
 # NEW 中不得出现受保护路径（第二道防线）
@@ -1149,7 +1294,8 @@ while IFS= read -r -d '' rel; do
 done < "$NEW_FILES"
 
 log "受保护数据快照（恢复前）"
-snapshot_protected "$PROTECTED_BEFORE"
+snapshot_protected "$PROTECTED_BEFORE" \
+  || die "部署前受保护数据快照生成失败（不能在没有基线的情况下继续）。"
 
 # ============================================================
 # 解压前路径安全检查
