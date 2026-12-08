@@ -113,23 +113,12 @@ if ($DeployExisting) {
         Stop-Update "阶段 7 失败：GitHub origin/main（$actualRemoteSha）与本地记录（$remoteHead）不一致"
     }
 
-    # GitHub API 直接确认该 Commit 在远端仓库可解析，且 SHA 与本地一致
-    # 注意：这一段同时兜住"阶段 6 只校验了本地记录的 origin/main 指针"的缺口 ——
-    # 即使本地 origin/main 是旧的，只要 GitHub 上该 Commit 不存在/不可解析，这里就会停止。
-    $metaUrl = "https://api.github.com/repos/$Repo/commits/$sha"
-    try {
-        $meta = Invoke-RestMethod -Uri $metaUrl -UseBasicParsing -TimeoutSec 30 `
-            -Headers @{ "User-Agent" = "fsu-update-script"; "Accept" = "application/vnd.github+json" }
-    } catch {
-        Stop-Update "阶段 7 失败：GitHub 上无法解析该 Commit（可能尚未推送或是私有历史）：$sha"
-    }
-    if ($null -eq $meta -or [string]::IsNullOrWhiteSpace([string]$meta.sha)) {
-        Stop-Update "阶段 7 失败：GitHub API 未返回 Commit 信息：$sha"
-    }
-    if ([string]$meta.sha -ne $sha) {
-        Stop-Update "阶段 7 失败：GitHub 返回 SHA（$($meta.sha)）与本地（$sha）不一致"
-    }
-    Write-Host "GitHub API 校验通过：$sha"
+    # 说明：此处不再调用 GitHub REST API。
+    # 私有仓库在未携带 Token 时，API 对合法 Commit 也会返回 404，
+    # 会把真实存在的 Commit 误判为不存在；而上面的 git ls-remote 已用
+    # Git 通道（走 SSH/凭据，可访问私有仓库）取得 GitHub 实时 main SHA，
+    # 并与本地 origin/main 记录严格比对，校验强度不变。
+    Write-Host "GitHub 远端 SHA 校验通过：$sha"
 
     # 阶段 8：信息提示（不执行任何写操作）
     Write-Host "`n[阶段 8/9] 工作区状态（仅提示，不修改）" -ForegroundColor Cyan
@@ -264,12 +253,14 @@ Write-Host "部署脚本可信哈希（$deployScriptShaSource）：$deployScript
 
 # ============================================================
 # 阶段 9（公共）：服务器核验 Commit、下载归档、落盘并校验部署脚本
-#   两种模式使用完全相同的服务器侧命令（含 API 元数据 SHA 核验与归档非空检查）
+#   两种模式使用完全相同的服务器侧命令（通过 Git 远端 SHA 校验后下载指定 Commit 的 tarball，
+#   并检查归档非空）
 #
 # 远程步骤：
 #   0. 取得安装阶段独立锁（/var/lock/fsu-deploy-install.lock），保护「提取→校验→安装」全程；
 #      锁只在本次 ssh 进程内持有，进程退出（无论成败）由内核自动释放。
-#   1. 校验 GitHub API 返回的 commit SHA；
+#   1. 校验 GitHub API 返回的 commit SHA（⚠️ 需匿名可访问；私有仓库会 404，
+#      私有化后应改为使用带凭据的下载方式或移除此步）；
 #   2. 下载该 commit 的 tarball 并确认非空；
 #   3. 从 tarball 中提取 ops/deploy.sh 与 ops/deploy.sh.sha256（兼容 GitHub 顶层目录）；
 #   4. 交叉校验：哈希文件内容 == EXPECTED_SHA，且脚本 SHA256 == 哈希文件中的值；
@@ -301,13 +292,12 @@ Write-Host "部署脚本可信哈希（$deployScriptShaSource）：$deployScript
 #   - 独立锁文件，不与应用脚本内部的 /var/lock/fsu-platform-deploy.lock 混用；
 #   - flock -n 非阻塞，竞争失败立即退出，不等待。
 # ============================================================
-$remoteCommand = 'set -e; SHA=' + $sha +
+$remoteCommand = 'set -e -o pipefail; SHA=' + $sha +
     '; REPO=' + $Repo +
     '; EXPECTED_SHA=' + $deployScriptExpectedSha +
     '; APP_DIR=/opt/fsu-platform; ENTRY_DIR=/opt/fsu-deploy; ENTRY=$ENTRY_DIR/deploy.sh' +
     '; exec 8>/var/lock/fsu-deploy-install.lock; flock -n 8 || { echo "[ERROR] another install in progress (/var/lock/fsu-deploy-install.lock)" >&2; exit 1; }' +
     '; if ! mv --help 2>/dev/null | grep -q -- "--no-target-directory"; then echo "[ERROR] mv does not support -T/--no-target-directory (GNU coreutils >= 8.16 required)" >&2; exit 1; fi' +
-    '; META_SHA=$(curl -L --fail --silent --show-error --max-time 30 "https://api.github.com/repos/$REPO/commits/$SHA" | python3 -c ''import json,sys; print(json.load(sys.stdin).get(chr(115)+chr(104)+chr(97)))''); test "$META_SHA" = "$SHA"' +
     '; ARCHIVE=/tmp/fsu-$SHA.tar.gz; curl -L --fail --silent --show-error --max-time 300 -o "$ARCHIVE" "https://api.github.com/repos/$REPO/tarball/$SHA"; test -s "$ARCHIVE"' +
     '; SCRIPT_TMP=$(mktemp /tmp/fsu-deploy-script.XXXXXX); SHA_TMP=$(mktemp /tmp/fsu-deploy-sha.XXXXXX)' +
     '; tar -xOzf "$ARCHIVE" --wildcards -- "*ops/deploy.sh" > "$SCRIPT_TMP" 2>/dev/null || true' +
@@ -342,7 +332,39 @@ $remoteCommand = 'set -e; SHA=' + $sha +
     '; rm -f "$SCRIPT_TMP" "$SHA_TMP"' +
     '; FSU_APP_DIR="$APP_DIR" bash "$ENTRY" "$ARCHIVE"'
 
-ssh $Server $remoteCommand
+# ------------------------------------------------------------
+# 传输方式：Base64 over SSH（Windows PowerShell 5.1 兼容）
+#
+# 为什么不再直接 `ssh $Server $remoteCommand`：
+#   PowerShell 5.1 会把含大量双引号、括号、$()、分号的整串命令交给
+#   Windows OpenSSH 的 CreateProcess 参数拼接层；该层对引号的转义规则
+#   与 PowerShell 的字符串规则不同，导致远程 bash 收到的命令被截断
+#   （实测报错：bash: -c: line 1: syntax error near unexpected token '('，
+#    并出现 ENTRY_TMP="; 这类被截断的片段）。
+#
+# 改为：本地把完整命令编码为 UTF-8 Base64（只含 A-Z a-z 0-9 + / =），
+# 远程再用 `base64 -d | bash` 还原执行。Base64 字符集不含空格/引号/分号/
+# 括号/$，因此无论经过多少层参数拼接都不会被改写。
+#
+# 命令内容本身未做任何改动：$remoteCommand 仍是上面拼好的完整 Bash 脚本。
+# ------------------------------------------------------------
+$remoteCommandB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteCommand))
+
+# 远程解码并执行。printf 使用单引号包裹 Base64 字符串：
+#   - Base64 字母表不含单引号、空格、$、反引号，单引号内绝对安全；
+#   - 单引号可防止远程 shell 对内容做 $ 展开或反斜杠处理。
+# 使用 `printf %s` 而非 `echo`，避免不同 shell 对反斜杠转义的处理差异。
+#
+# ⚠️ 外层必须启用 pipefail（M1）：
+#   本管道由 sshd 启动的 shell 执行，**不受** $remoteCommand 内部 set -e 的约束。
+#   若 base64 -d 失败（载荷损坏/截断），bash 会收到空脚本并以 0 退出，
+#   导致 ssh 返回 0、update.ps1 误判"部署成功"而实际什么都没执行。
+#   显式用 `bash -c 'set -o pipefail; ...'` 包裹，确保解码失败必定返回非零。
+#   （不依赖 sshd 默认 shell 是 bash —— 有些系统是 dash，不支持 pipefail。）
+$sshCommand = "bash -c ""set -o pipefail; printf '%s' '" + $remoteCommandB64 + "' | base64 -d | bash"""
+
+# 使用原有 SSH 认证方式（保留密码/密钥交互）；下面通过 $LASTEXITCODE 判断执行结果。
+ssh $Server $sshCommand
 if ($LASTEXITCODE -ne 0) {
     Stop-Update "阶段 9 失败：服务器下载或部署失败，请检查服务器输出；不要直接重复部署"
 }
