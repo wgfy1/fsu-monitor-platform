@@ -1087,7 +1087,7 @@ done
 python3 -c 'import tarfile, hashlib, sys; assert sys.version_info >= (3,6)' 2>/dev/null \
   || die "python3 版本或 tarfile 不可用（需要 >= 3.6）"
 printf 'a\0' | sort -z >/dev/null 2>&1 || die "sort 不支持 -z"
-printf 'a\0' | comm -z -13 - - >/dev/null 2>&1 || die "comm 不支持 -z"
+comm -z -13 <(printf 'a\0') <(printf 'b\0') >/dev/null 2>&1 || die "comm 不支持 -z"
 find "$APP_DIR" -maxdepth 0 -printf '%P\n' >/dev/null 2>&1 || die "find 不支持 -printf"
 
 [[ -d "$APP_DIR" ]] || die "项目目录不存在：$APP_DIR（可用 FSU_APP_DIR 覆盖）"
