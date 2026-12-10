@@ -311,6 +311,17 @@ const AppLayout: React.FC = () => {
   // 进入任一子页时展开所属分组（其余分组不受影响，仍可手动展开/收起）
   const openKeys = parentKey ? [parentKey] : undefined;
 
+  // 四个「指标 + 图表 + 明细表」长页面（运行统计 / 运行报表 / 报警统计 / 报警报表）：
+  // 这些路由下由浏览器页面本身纵向滚动（document/body），
+  // 其余页面仍保持 100vh 应用框架 + Content 内部滚动，行为不变。
+  const DOCUMENT_SCROLL_ROUTES = [
+    '/statistics/operation',
+    '/reports/operation',
+    '/statistics/alarm',
+    '/reports/alarm',
+  ];
+  const documentScrollPage = DOCUMENT_SCROLL_ROUTES.includes(location.pathname);
+
   const handleLogout = () => {
     authApi.logout().catch(() => { /* 无状态登出，忽略失败 */ });
     clearAuth();
@@ -319,11 +330,12 @@ const AppLayout: React.FC = () => {
   };
 
   return (
-    /* 应用框架：整体锁定为一屏高，浏览器窗口不再被页面内容撑长。
+    /* 应用框架：默认整体锁定为一屏高，浏览器窗口不被页面内容撑长。
        外层 Layout 横向排列 → 左侧 Sidebar 从页面最顶端一直延伸到底部，
        右侧是独立的竖向 Layout（Header + Content），白色 Header 只属于右侧主体，
-       不横跨左侧导航。滚动只发生在 Content 或页面内部的指定区域。 */
-    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
+       不横跨左侧导航。滚动只发生在 Content 或页面内部的指定区域。
+       运行统计页例外（--document-scroll）：框架不再限高，由浏览器页面滚动。 */
+    <Layout className={`app-layout${documentScrollPage ? ' app-layout--document-scroll' : ''}`}>
       <Sider width={200} className="app-sider">
         {/* 平台名称固定在最顶部（属于侧栏深色区域），菜单区内部滚动 */}
         <div className="app-sider__logo">基站监控平台</div>
@@ -367,7 +379,7 @@ const AppLayout: React.FC = () => {
           </ConfigProvider>
         </div>
       </Sider>
-      <Layout style={{ minWidth: 0, overflow: 'hidden' }}>
+      <Layout className="app-layout__body">
         <Header
           style={{
             flexShrink: 0,

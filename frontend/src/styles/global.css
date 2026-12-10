@@ -324,6 +324,20 @@ body,
   background: #f5f5f5 !important;
 }
 
+/* ---------- 应用外壳（原 App.tsx 内联样式，取值与原实现完全一致）----------
+ * 默认仍是「一屏高 + 不产生页面滚动」：滚动只发生在 Content 或页面内部区域。
+ * 四个统计/报表长页面会额外挂 .app-layout--document-scroll（见文件末尾），
+ * 该修饰类只改这几条路由的外壳高度策略，其余页面计算样式不变。 */
+.app-layout {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.app-layout__body {
+  min-width: 0;
+  overflow: hidden;
+}
+
 /* ---------- 主内容白色工作区：表格区内部滚动，分页钉在表格区底部 ----------
  * 高度链（自上而下，每层都是 flex 项，靠 flex-grow 分配剩余高度）：
  *   .ant-layout-content   ← 已是布局列，改为 flex 列容器
@@ -1473,4 +1487,72 @@ body,
     .ant-table-content {
     max-height: 360px;
   }
+}
+
+/* ---------- 四个统计/报表长页面：整页（document）纵向滚动 ----------
+ * 仅 /statistics/{operation,alarm} 与 /reports/{operation,alarm} 生效
+ * （类名由 App.tsx 按路由挂在外壳上；页面自身分别带 .operation-stats /
+ * .operation-report / .alarm-stats / .alarm-report）。
+ * 其余页面继续沿用上面的 100vh 框架与内部滚动，不受影响。
+ *
+ * 解除的限制，从上到下：
+ *   1) 外壳 Layout 的 height: 100vh + overflow: hidden —— 页面内容被锁进一屏；
+ *   2) .ant-layout-content 的 overflow-y: auto —— 内容只在右侧区域内部滚动；
+ *   3) 明细表 .ant-table-content 的 max-height: 420px —— 表格自己又套一层滚动。
+ *      （PageContainer 在本页已显式传 fill={false}，不再套用列表页高度链。）
+ * 现在页面按内容自然增高，滚动条出现在浏览器窗口上，设备明细随页面完整展开。 */
+
+/* 1) 外壳：不再限高，交由文档流决定高度 */
+.app-layout.app-layout--document-scroll {
+  height: auto;
+  min-height: 100vh;
+  overflow: visible;
+}
+
+/* 左上角的平台名称与左侧菜单保持原布局与视觉：侧栏仍是一屏高并在页面滚动时
+   吸附在视口顶部，菜单区继续在侧栏内部滚动。 */
+.app-layout--document-scroll > .ant-layout-sider {
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+}
+
+/* 右侧主体：高度随内容增长 */
+.app-layout--document-scroll > .app-layout__body {
+  min-height: 100vh;
+  overflow: visible;
+}
+
+/* 顶部导航保持可见（与改版前只滚动内容区的观感一致） */
+.app-layout--document-scroll > .app-layout__body > .ant-layout-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+/* 2) 内容区不再是独立滚动容器，也不能被 flex 拉伸固定高度 */
+.app-layout--document-scroll .ant-layout-content {
+  flex: 1 0 auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+/* 3) 明细表：取消表格内部独立纵向滚动，由整页滚动承担。
+   只作用于这四个长页面里的明细卡（运行报表有两张明细表），
+   不影响其他报表页的 .report-detail-card。 */
+.app-layout--document-scroll
+  :is(.operation-stats, .operation-report, .alarm-stats, .alarm-report)
+  .report-detail-card > .ant-card-body > .ant-table-wrapper
+  .ant-table-content {
+  max-height: none;
+  overflow-y: visible !important;
+}
+
+/* 取消内部滚动后无需吸顶表头，避免表头悬浮在页面中间 */
+.app-layout--document-scroll
+  :is(.operation-stats, .operation-report, .alarm-stats, .alarm-report)
+  .report-detail-card > .ant-card-body > .ant-table-wrapper
+  .ant-table-thead {
+  position: static;
 }

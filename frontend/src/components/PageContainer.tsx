@@ -22,6 +22,8 @@ interface PageContainerProps {
    * 长详情页保持 false（由主内容区自然纵向滚动）。
    */
   fill?: boolean;
+  /** 附加类名（仅用于页面级样式作用域，不改变布局本身） */
+  className?: string;
   children: React.ReactNode;
 }
 
@@ -58,6 +60,7 @@ const PageContainer: React.FC<PageContainerProps> = ({
   filters,
   card = true,
   fill,
+  className,
   children,
 }) => {
   // 只有标题、没有筛选也没有操作时，这一行没有任何可交互内容——不渲染，
@@ -76,7 +79,7 @@ const PageContainer: React.FC<PageContainerProps> = ({
   );
 
   return (
-    <div className={`page-container${(fill ?? card) ? ' page-container--fill' : ''}`}>
+    <div className={`page-container${(fill ?? card) ? ' page-container--fill' : ''}${className ? ` ${className}` : ''}`}>
       {card ? (
         // 列表页：工具栏与表格、分页同在**同一张**白卡内，
         // 不会出现"工具栏一张卡、表格另一张卡"的分裂。

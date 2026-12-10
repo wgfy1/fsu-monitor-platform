@@ -163,6 +163,10 @@ const OperationReport: React.FC = () => {
   return (
     <PageContainer
       title="运行报表"
+      /* 与运行统计页一致：不套用列表页的 fill 高度链，卡片随内容自然增高，
+         由浏览器页面整体纵向滚动（见 global.css 的 .app-layout--document-scroll 段）。 */
+      fill={false}
+      className="operation-report"
       actions={
         <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
           刷新
