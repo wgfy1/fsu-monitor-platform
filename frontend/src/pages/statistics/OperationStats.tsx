@@ -87,6 +87,11 @@ const OperationStats: React.FC = () => {
     <PageContainer
       title="运行统计"
       actions={<Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>}
+      /* 本页是「指标 + 图表 + 明细表」的长页面：不套用列表页的 fill 高度链，
+         卡片随内容自然增高，由浏览器页面整体纵向滚动（见 global.css 的
+         .app-layout--document-scroll / .operation-stats 段）。 */
+      fill={false}
+      className="operation-stats"
     >
       <Space wrap style={{ marginBottom: 16 }}>
         <Select
