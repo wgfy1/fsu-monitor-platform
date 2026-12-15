@@ -305,8 +305,10 @@ export class RawAlarmArchive {
       if (this.totalBytes + prepared.gz.length > this.maxBytes) {
         await this.refreshInventory(nowMs);
         if (this.totalBytes + prepared.gz.length > this.maxBytes) {
-          // 优先删除最早的归档文件；删除失败的文件保持计数，继续尝试下一个
+          // 优先删除最早的归档文件；删除失败的文件保持计数，继续尝试下一个。
+          // 禁止删除当前正在写入的目标日期文件：否则当天已归档的历史记录会全部丢失。
           const candidates = Array.from(this.files.values())
+            .filter((entry) => entry.name !== fileName)
             .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.name.localeCompare(b.name)));
           for (const entry of candidates) {
             if (this.totalBytes + prepared.gz.length <= this.maxBytes) break;

@@ -655,7 +655,7 @@ async function main() {
     };
     check(today.magicOk && today.records.length === 1, '新记录文件可正常解压');
 
-    // 12b. 单文件已占满 1GB，无可保留旧文件：清理目标文件后写入，仍不超限
+    // 12b. 今日文件已占满 1GB 且无旧文件可清理：禁止删除今日文件，跳过新记录并记录错误
     const dir2 = freshDir('hard-limit-1gb-single');
     fs.mkdirSync(dir2, { recursive: true });
     const todayFile = path.join(dir2, '2026-12-15.jsonl.gz');
@@ -667,17 +667,22 @@ async function main() {
       scanIntervalMs: 60 * 60 * 1000,
       clock: () => clockDate,
     });
-    const ok2 = await arc2.record({
-      topic: 'gw/v1/alarmReport/g2', gwId: 'g2', payload: Buffer.from('single'),
-      receivedAt: clockDate,
+    let ok2 = null;
+    const errLines2 = await captureErrors(async () => {
+      ok2 = await arc2.record({
+        topic: 'gw/v1/alarmReport/g2', gwId: 'g2', payload: Buffer.from('single'),
+        receivedAt: clockDate,
+      });
+      await arc2.flush();
     });
-    await arc2.flush();
     const size2 = allFiles(dir2).reduce((s, n) => s + fs.statSync(path.join(dir2, n)).size, 0);
-    const parsed2 = readArchiveDir(dir2);
-    check(ok2 === true && size2 <= RAW_ALARM_ARCHIVE_MAX_BYTES,
-      '今日文件占满时清理后写入，总量仍不超 1GB', { ok2, size2 });
-    check(parsed2.length === 1 && parsed2[0].magicOk && parsed2[0].records.length === 1,
-      '重写后的归档文件可正常解压');
+    check(ok2 === false, '今日文件占满且无旧文件可清理时跳过新记录');
+    check(errLines2.some((l) => l.includes('[raw-alarm-archive]')),
+      '今日文件占满跳过时已记录错误日志');
+    check(fs.existsSync(todayFile) && fs.statSync(todayFile).size === RAW_ALARM_ARCHIVE_MAX_BYTES,
+      '今日文件未被删除或改写');
+    check(size2 <= RAW_ALARM_ARCHIVE_MAX_BYTES,
+      '今日文件占满跳过时总量仍不超 1GB', { size2 });
   }
 
   // ==========================================================
@@ -974,6 +979,120 @@ async function main() {
       }),
       '压缩输入来自同步冻结的快照'
     );
+  }
+
+  // ==========================================================
+  console.log('\n[18] 容量清理禁止删除当天目标文件，旧日期文件按规则清理');
+  // ==========================================================
+  {
+    const clockDate = new Date('2026-12-15T12:00:00.000Z');
+    const makeRecordGz = (date, topic, payloadBuf) => {
+      const line = Buffer.from(`${JSON.stringify({
+        receivedAt: `${date}T08:00:00.000Z`,
+        topic,
+        gwId: 'g',
+        payloadBase64: payloadBuf.toString('base64'),
+        payloadLength: payloadBuf.length,
+      })}\n`, 'utf8');
+      return zlib.gzipSync(line);
+    };
+
+    // 18a. 今日文件已有 2 条记录；清理旧日期文件后仍放不下新记录 → 跳过，今天文件保持完整
+    const dir = freshDir('capacity-protect-today');
+    fs.mkdirSync(dir, { recursive: true });
+    const todayName = '2026-12-15.jsonl.gz';
+    const todayToday = path.join(dir, todayName);
+    const todayPayloads = [crypto.randomBytes(1500), crypto.randomBytes(1500)];
+    for (let i = 0; i < todayPayloads.length; i++) {
+      fs.appendFileSync(todayToday, makeRecordGz('2026-12-15', `gw/v1/alarmReport/old-${i}`, todayPayloads[i]));
+    }
+    const todaySizeBefore = fs.statSync(todayToday).size;
+    const todayBytesBefore = fs.readFileSync(todayToday);
+
+    const oldName = '2026-12-13.jsonl.gz';
+    const oldFile = path.join(dir, oldName);
+    fs.writeFileSync(oldFile, makeRecordGz('2026-12-13', 'gw/v1/alarmReport/older', crypto.randomBytes(1500)));
+    const oldSizeBefore = fs.statSync(oldFile).size;
+
+    // 上限 = 今日文件 + 旧文件 + 少量余量，但不足以容纳新的大记录
+    const maxBytes = todaySizeBefore + oldSizeBefore + 100;
+    const arc = new RawAlarmArchive({
+      directory: dir,
+      maxBytes,
+      retentionDays: 3650,
+      scanIntervalMs: 60 * 60 * 1000,
+      clock: () => clockDate,
+    });
+    const newPayload = crypto.randomBytes(2500);
+    let result = null;
+    const errLines = await captureErrors(async () => {
+      result = await arc.record({
+        topic: 'gw/v1/alarmReport/new-too-big', gwId: 'g', payload: newPayload,
+        receivedAt: clockDate,
+      });
+      await arc.flush();
+    });
+
+    const files = allFiles(dir);
+    check(result === false, '清理旧文件后仍放不下时跳过当前记录');
+    check(errLines.some((l) => l.includes('[raw-alarm-archive]')), '跳过当前记录时记录错误日志');
+    check(!files.includes(oldName), '其他旧日期归档文件仍按容量规则正常清理');
+    check(files.includes(todayName), '当天目标归档文件未被删除');
+    const todayBytesAfter = fs.readFileSync(todayToday);
+    check(todayBytesAfter.equals(todayBytesBefore), '当天 gzip 文件字节完全未被修改');
+    const todayParsed = zlib.gunzipSync(todayBytesAfter).toString('utf8')
+      .trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    check(todayParsed.length === 2, '当天原有记录数量保持不变', todayParsed.length);
+    check(
+      todayParsed.every((r, i) =>
+        Buffer.from(r.payloadBase64, 'base64').equals(todayPayloads[i]) &&
+        r.topic === `gw/v1/alarmReport/old-${i}`
+      ),
+      '当天原有记录内容保持不变'
+    );
+    const total = allFiles(dir).reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0);
+    check(total <= maxBytes, `跳过后的归档总量不超过上限（${total} <= ${maxBytes}）`, total);
+
+    // 18b. 清理旧日期文件后可以容纳新记录 → 正常追加，当天原有记录仍完整保留
+    const dir2 = freshDir('capacity-protect-today-ok');
+    fs.mkdirSync(dir2, { recursive: true });
+    const today2 = path.join(dir2, todayName);
+    const firstBuf = crypto.randomBytes(1500);
+    fs.appendFileSync(today2, makeRecordGz('2026-12-15', 'gw/v1/alarmReport/keep-0', firstBuf));
+    const today2SizeBefore = fs.statSync(today2).size;
+    const old2 = path.join(dir2, '2026-12-13.jsonl.gz');
+    fs.writeFileSync(old2, makeRecordGz('2026-12-13', 'gw/v1/alarmReport/old', crypto.randomBytes(1500)));
+    const old2Size = fs.statSync(old2).size;
+    const new2 = crypto.randomBytes(500);
+    // 上限：今天原有 + 新记录 + 余量；删掉旧文件后仍可容纳
+    const maxBytes2 = today2SizeBefore + old2Size + 100;
+    const arc2 = new RawAlarmArchive({
+      directory: dir2,
+      maxBytes: maxBytes2,
+      retentionDays: 3650,
+      scanIntervalMs: 60 * 60 * 1000,
+      clock: () => clockDate,
+    });
+    const result2 = await arc2.record({
+      topic: 'gw/v1/alarmReport/new-ok', gwId: 'g', payload: new2,
+      receivedAt: clockDate,
+    });
+    await arc2.flush();
+    const files2 = allFiles(dir2);
+    check(result2 === true, '清理旧日期文件后能够容纳时正常写入');
+    check(!files2.includes('2026-12-13.jsonl.gz') && files2.includes(todayName),
+      '删除旧日期文件且保留当天文件');
+    const parsed2 = readArchiveDir(dir2).find((f) => f.name === todayName);
+    check(parsed2 && parsed2.magicOk && parsed2.records.length === 2,
+      '当天文件包含原有记录和新增记录', parsed2 && parsed2.records.length);
+    check(
+      parsed2 &&
+      Buffer.from(parsed2.records[0].payloadBase64, 'base64').equals(firstBuf) &&
+      Buffer.from(parsed2.records[1].payloadBase64, 'base64').equals(new2),
+      '当天原有记录与新记录内容均完整正确'
+    );
+    const total2 = allFiles(dir2).reduce((s, n) => s + fs.statSync(path.join(dir2, n)).size, 0);
+    check(total2 <= maxBytes2, `写入后总量不超过上限（${total2} <= ${maxBytes2}）`, total2);
   }
 
   // 清理
