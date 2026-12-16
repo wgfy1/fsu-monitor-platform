@@ -29,6 +29,7 @@ import { setPublisher, handleDownlinkResponse, Publisher } from './downstream';
 // 平台主动校时：login 成功即标记"上线事件"（真正发送由校时模块在订阅就绪后执行）
 import { onGatewayOnline } from './ntpSync';
 import { FsuAck } from './types';
+import { archiveRawAlarmReport } from './rawAlarmArchive';
 
 /** 协议规定的上行方法（统一小写，用于大小写无关的比配） */
 const UPLINK_LOGIN = METHODS.LOGIN.toLowerCase();
@@ -108,6 +109,26 @@ export async function routeUplink(
 
   const method = parsed.method;
   const methodLower = method.toLowerCase();
+
+  // === 0. alarmReport 原始上行报文归档 ===
+  //    必须在报文大小检查 / JSON 解析 / 信封校验 / 过期过滤之前捕获原始字节，
+  //    用于追溯产生、消除、重复上报与异常报文。
+  //    归档调用同步完成 payload 复制与时间冻结，压缩/写盘异步执行，
+  //    不阻塞也不改变后续告警处理；归档失败只记错误，不影响后续流程。
+  if (methodLower === UPLINK_ALARM_REPORT) {
+    try {
+      void archiveRawAlarmReport({
+        topic,
+        gwId: parsed.gwId,
+        payload,
+        receivedAt: new Date(),
+      }).catch((err: any) => {
+        console.error(`[FSU] alarmReport 原始报文归档异常: topic=${topic}`, err?.message || err);
+      });
+    } catch (err: any) {
+      console.error(`[FSU] alarmReport 原始报文归档异常: topic=${topic}`, err?.message || err);
+    }
+  }
 
   // === 1. 报文大小（协议 3.2 a）——超限直接拒绝，不进入 JSON 解析 ===
   const sizeCheck = checkPayloadSize(payload);
