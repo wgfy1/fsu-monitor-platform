@@ -411,17 +411,25 @@ export class AlarmService {
    * @param tenantId 租户ID：传入时仅解决该租户设备的告警
    */
   /**
-   * 按厂家协议 serialNo 查找未解决告警（协议 4.4：serialNo 是告警唯一标识）
+   * 按厂家协议四元组查找未解决告警：
+   *   device_id（gwId）+ type（devId）+ value（meterId）+ serial_no
    *
-   * 这是厂家告警去重/关联的**唯一依据**：不再按类型+文本猜测，
-   * 避免不同告警点内容相同时被误判为重复、或同一点告警被漏判。
+   * 必须同时匹配测点：同一网关下不同测点可能使用相同 serialNo，
+   * 仅按 device_id + serial_no 匹配会把消除报文错误关闭到其他测点的告警。
    * @returns 未解决的告警；不存在返回 null
    */
-  static async findUnresolvedBySerialNo(deviceId: string, serialNo: number): Promise<Alarm | null> {
+  static async findUnresolvedBySerialNo(
+    deviceId: string,
+    devId: string,
+    meterId: string,
+    serialNo: number
+  ): Promise<Alarm | null> {
     try {
       const row = await database.get(
-        'SELECT * FROM alarms WHERE device_id = ? AND serial_no = ? AND resolved = 0 ORDER BY id DESC LIMIT 1',
-        [deviceId, serialNo]
+        `SELECT * FROM alarms
+          WHERE device_id = ? AND type = ? AND value = ? AND serial_no = ? AND resolved = 0
+          ORDER BY id DESC LIMIT 1`,
+        [deviceId, devId, meterId, serialNo]
       );
       return (row as Alarm) || null;
     } catch (error) {
