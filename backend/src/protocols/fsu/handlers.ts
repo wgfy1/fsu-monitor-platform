@@ -367,9 +367,9 @@ export async function handleDataReport(body: any, ctx: HandlerContext): Promise<
 /**
  * 4.4 告警上报
  *
- * 去重/关联（用户要求 §8.1）：以 **serialNo** 为准，不再按类型+文本猜测。
- *   alarmFlag=1 → 该 serialNo 未解决则忽略（重复上报），否则按协议时间创建
- *   alarmFlag=0 → 按 serialNo 找到告警并消除，优先使用协议 clearTime
+ * 去重/关联：以 **gwId + devId + meterId + serialNo** 四元组为准。
+ *   alarmFlag=1 → 该四元组已有未解决告警则忽略（重复上报），否则按协议时间创建
+ *   alarmFlag=0 → 按四元组找到告警并消除，优先使用协议 clearTime
  * alarmLevel 一并保留；告警创建后仍走既有 AlarmService → 告警推送链路（未改动）。
  */
 export async function handleAlarmReport(body: any, ctx: HandlerContext): Promise<FsuAck> {
@@ -438,9 +438,12 @@ export async function handleAlarmReport(body: any, ctx: HandlerContext): Promise
   const clearTimeMs = p.clearTime !== undefined ? p.clearTime * 1000 : undefined;
 
   if (p.alarmFlag === 1) {
-    const dup = await AlarmService.findUnresolvedBySerialNo(gwId, p.serialNo);
+    const dup = await AlarmService.findUnresolvedBySerialNo(gwId, p.devId, p.meterId, p.serialNo);
     if (dup) {
-      console.log(`[FSU] alarmReport 重复 serialNo=${p.serialNo} 已忽略 (gwId=${gwId})`);
+      console.log(
+        `[FSU] alarmReport 重复已忽略: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
+        `serialNo=${p.serialNo}, alarmId=${dup.id}`
+      );
       return buildAck('alarmReport', id, CODES.SUCCESS);
     }
     // severity 写中性占位值：协议 4.4 只定义 alarmLevel ∈ [1,5]，
@@ -457,14 +460,20 @@ export async function handleAlarmReport(body: any, ctx: HandlerContext): Promise
       `devId=${p.devId}, meterId=${p.meterId}` + (p.isHistory === 1 ? ' (历史告警)' : '')
     );
   } else {
-    const target = await AlarmService.findUnresolvedBySerialNo(gwId, p.serialNo);
+    // 消除必须同时匹配 gwId + devId + meterId + serialNo，避免关闭其他测点的告警
+    const target = await AlarmService.findUnresolvedBySerialNo(gwId, p.devId, p.meterId, p.serialNo);
     if (!target) {
-      console.log(`[FSU] alarmReport 消除但未找到告警: gwId=${gwId}, serialNo=${p.serialNo}（按已消除处理）`);
+      console.log(
+        `[FSU] alarmReport 消除但未找到匹配告警: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
+        `serialNo=${p.serialNo}, level=${p.alarmLevel}, alarmTime=${p.alarmTime}, ` +
+        `clearTime=${p.clearTime ?? 0}（不关闭其他测点告警，按已消除处理）`
+      );
       return buildAck('alarmReport', id, CODES.SUCCESS);
     }
     await AlarmService.resolveAlarm(target.id, null, clearTimeMs);
     console.log(
-      `[FSU] alarmReport 消除: gwId=${gwId}, serialNo=${p.serialNo}, alarmId=${target.id}` +
+      `[FSU] alarmReport 消除: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
+      `serialNo=${p.serialNo}, alarmId=${target.id}` +
       (clearTimeMs ? `, clearTime=${new Date(clearTimeMs).toISOString()}` : '')
     );
   }
