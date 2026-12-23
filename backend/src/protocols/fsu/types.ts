@@ -101,7 +101,7 @@ export interface AlarmReportParams {
   devId: string;
   /** 信号量id（必须，string） */
   meterId: string;
-  /** 序列号（必须，int）：厂家定义的告警唯一标识，去重/关联以此为准 */
+  /** 序列号（必须，int）：厂家原始告警序号（原样保留）；唯一性/消除匹配不再以此为准 */
   serialNo: number;
   /** 是否是历史告警（必须，int 1-是 0-否；Demo 中缺省，按 0 处理） */
   isHistory: number;

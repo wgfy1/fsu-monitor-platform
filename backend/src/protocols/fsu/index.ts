@@ -50,8 +50,9 @@ let publishFn: Publisher | null = null;
  * 为什么必须串行：dataReport 的增量合并是"读现有 latest_meters → 合并 → 写回"，
  * 同一网关若在极短时间内连发多条（网关常按 devId 分多条上报），
  * 并发执行会出现读-改-写竞争：各自读到旧快照，后写者覆盖前者，导致子设备数据丢失。
- * 同理，alarmReport 的 serialNo 去重（先查后插）在并发下会重复建告警。
- * 按 gwId 串行即可同时消除这两类竞争，且天然保证同一网关消息的处理顺序。
+ * 同理，alarmReport 的未解决唯一性（先查后插，按 device_id + type + value）在并发下
+ * 可能重复建告警。按 gwId 串行即可消除这两类竞争，且天然保证同一网关消息的处理顺序；
+ * 数据库层另有触发器与部分唯一索引兜底（见 models/database.ensureAlarmUnresolvedUniqueness）。
  */
 const gwQueues = new Map<string, Promise<void>>();
 
@@ -202,7 +203,7 @@ export async function routeUplink(
   // 发送方可能大小写不一致），避免因大小写差异落到兜底分支。
   if (!KNOWN_UPLINK_METHODS.has(methodLower)) return false;
 
-  // 同一网关串行处理（消除 latest_meters 读-改-写竞争与 serialNo 去重竞争）
+  // 同一网关串行处理（消除 latest_meters 读-改-写竞争与告警未解决唯一性查重竞争）
   const queueKey = gwId ?? `__no_gw__`;
   await enqueuePerGateway(queueKey, async () => {
     try {

@@ -384,7 +384,61 @@ cp ./backend/data/fsu.db ./backups/fsu-$(date +%Y%m%d).db
 | `door` | `1246001` | 门磁 |
 
 未知 `devId` 回退为通用厂家告警类型。协议携带的 `serialNo` / `alarmLevel` / `isHistory`
-一并落库（`alarms.serial_no` / `alarm_level` / `is_history`），用于去重与历史告警标记。
+一并落库（`alarms.serial_no` / `alarm_level` / `is_history`），原始报文信息完整保留；
+其中 `serialNo` / `alarmLevel` **不参与**告警唯一性判断和消除匹配。
+
+### 告警唯一性规则
+
+同一个设备、同一个测点、同一个告警类型（同一个告警名称）最多只能存在一条**未解决**告警。
+唯一性判断使用三字段：
+
+```
+device_id + type + value        (gwId + devId + meterId)
+```
+
+- **产生（alarmFlag=1）**：已有同键未解决告警时忽略本次上报（不因 `serialNo` 或 `alarmLevel`
+  不同而新建），保留首次产生记录的原始字段并记录重复日志；无未解决记录时正常创建。
+- **消除（alarmFlag=0）**：按三字段查找未解决告警并消除（将该组合下**全部**未解决记录统一
+  标记为已解决，兼容历史存量重复记录），不要求消除报文的 `serialNo` / `alarmLevel` 与产生报文
+  一致；未找到时只记录未匹配日志，不执行更新，不关闭其他测点 / 其他告警类型，也不新建记录。
+- **不同测点、不同告警类型、不同设备**互不影响。
+- **并发与数据库一致性**：同一网关 MQTT 报文串行处理（`enqueuePerGateway`）；查重+插入在
+  `Database.transaction` 中完成；数据库另有触发器 `trg_alarms_unresolved_unique_ins/_upd`
+  与部分唯一索引 `ux_alarms_unresolved_key`（`WHERE resolved=0 AND value IS NOT NULL`）兜底。
+
+### 存量重复未解决告警的处理方式
+
+启动迁移 `ensureAlarmUnresolvedUniqueness()` 会**只读识别**存量中同一
+`(device_id, type, value)` 的多条未解决记录，启动阶段**不删除、不关闭、不修改任何历史记录**
+（产生时间、解决时间、告警级别、序号均原样保留）：
+
+- 若存量**无**重复：创建部分唯一索引 `ux_alarms_unresolved_key`。
+- 若存量**有**重复：跳过创建唯一索引（避免迁移失败），由触发器继续拦截新的重复写入，
+  并在启动日志中逐组打印 `device_id / type / value / count / ids`（超过 20 组只打印提示）。
+
+**消除时统一处理整组重复记录**：
+
+- 协议消除（`alarmFlag=0`）与 Web 手动消除（`PUT /api/alarms/:id/resolve`）都会按
+  `device_id + type + value` 找到该组合下**全部**未解决记录，统一标记 `resolved=1`；
+- 统一使用本次消除的 `resolved_at`（协议 `clearTime × 1000` 毫秒；手动消除使用当前毫秒时间）；
+- 仅更新 `resolved` / `resolved_at`，不修改 `serial_no` / `alarm_level` / `created_at` / `message` 等原始字段；
+- 只影响同一设备 + 同一类型 + 同一测点，不影响其他设备、测点、告警类型；
+- 不存在未解决记录时不执行更新（协议消除只记录未匹配日志；手动消除返回不存在/已解决）。
+
+> 存量重复组在被消除报文或手动消除之前仍保持原状（不会被自动关闭）。整组消除完成后该组合
+> 无未解决记录；如需启用部分唯一索引，在确认无重复后重启服务即可（迁移会自动创建
+> `ux_alarms_unresolved_key`）。如需在消除前人工清理，可先用只读 SQL 导出清单并备份数据库：
+
+```sql
+-- 只读识别存量重复组（不在服务启动/运行过程中自动执行清理）
+SELECT device_id, type, value, COUNT(*) AS count, GROUP_CONCAT(id) AS ids
+  FROM alarms
+ WHERE resolved = 0 AND value IS NOT NULL
+ GROUP BY device_id, type, value
+HAVING COUNT(*) > 1
+ ORDER BY count DESC, device_id, type, value;
+```
+> 本仓库不提供、也不自动运行针对生产库的清理脚本。
 
 设备在线状态由心跳超时判定（`OFFLINE_THRESHOLD`，默认 10 分钟），写入 `devices.status`，
 **不产生告警记录**。
