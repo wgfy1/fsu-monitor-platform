@@ -367,9 +367,15 @@ export async function handleDataReport(body: any, ctx: HandlerContext): Promise<
 /**
  * 4.4 告警上报
  *
- * 去重/关联：以 **gwId + devId + meterId + serialNo** 四元组为准。
- *   alarmFlag=1 → 该四元组已有未解决告警则忽略（重复上报），否则按协议时间创建
- *   alarmFlag=0 → 按四元组找到告警并消除，优先使用协议 clearTime
+ * 唯一性/关联：以 **gwId + devId + meterId**（device_id + type + value）+ 未解决(resolved=0) 为准。
+ *   - 同一设备、同一测点、同一告警类型最多只能存在一条未解决告警；
+ *   - serialNo、alarmLevel 仅作为原始报文字段保留落库，**不参与**唯一性判断，
+ *     也**不要求**消除报文与产生报文一致；
+ *   - 同一测点的不同类型告警互不抑制、互不误消除；
+ *   - alarmFlag=1 → 已有未解决告警则忽略（记录重复日志），否则创建；
+ *     查重+插入在数据库事务与唯一约束保护下完成，并发下最多一条；
+ *   - alarmFlag=0 → 按三字段找到唯一未解决告警并消除，优先使用协议 clearTime；
+ *     找不到只记录未匹配日志，不关闭其他测点/类型，不新建。
  * alarmLevel 一并保留；告警创建后仍走既有 AlarmService → 告警推送链路（未改动）。
  */
 export async function handleAlarmReport(body: any, ctx: HandlerContext): Promise<FsuAck> {
@@ -438,42 +444,71 @@ export async function handleAlarmReport(body: any, ctx: HandlerContext): Promise
   const clearTimeMs = p.clearTime !== undefined ? p.clearTime * 1000 : undefined;
 
   if (p.alarmFlag === 1) {
-    const dup = await AlarmService.findUnresolvedBySerialNo(gwId, p.devId, p.meterId, p.serialNo);
+    // 先按三字段查询现有未解决告警（用于日志区分同/异 serialNo、alarmLevel），
+    // 真正写入由 createAlarmIfAbsent 在事务 + 数据库唯一约束保护下复查并插入。
+    const dup = await AlarmService.findUnresolvedByMeter(gwId, p.devId, p.meterId);
     if (dup) {
       console.log(
         `[FSU] alarmReport 重复已忽略: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
-        `serialNo=${p.serialNo}, alarmId=${dup.id}`
+        `serialNo=${p.serialNo}, level=${p.alarmLevel}, alarmId=${dup.id}, ` +
+        `已有serialNo=${dup.serial_no ?? ''}, 已有level=${dup.alarm_level ?? ''}` +
+        (String(dup.serial_no) !== String(p.serialNo) ? '（serialNo 不同仍按同一测点同类型抑制）' : '') +
+        (dup.alarm_level !== p.alarmLevel ? '（alarmLevel 不同仍按同一测点同类型抑制）' : '')
       );
       return buildAck('alarmReport', id, CODES.SUCCESS);
     }
     // severity 写中性占位值：协议 4.4 只定义 alarmLevel ∈ [1,5]，
     // **没有**给出它与 critical/warning 的对应关系，平台不做这个映射。
     // 厂家原始级别完整保存在 alarm_level 列，展示与统计都用它。
-    await AlarmService.createAlarm(
+    const outcome = await AlarmService.createAlarmIfAbsent(
       gwId, alarmType, FSU_ALARM_SEVERITY, message,
       // value 存**告警点编号**(meterId)，供详情页展示；serialNo 已在独立列中
       p.meterId, 'MQTT',
       { serialNo: p.serialNo, alarmLevel: p.alarmLevel, createdAtMs: alarmTimeMs, isHistory: p.isHistory },
     );
+    if (!outcome.created) {
+      // 事务内复查或数据库唯一约束兜底拦截：并发下同一告警只保留一条
+      console.log(
+        `[FSU] alarmReport 重复已忽略(并发/约束): gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
+        `serialNo=${p.serialNo}, level=${p.alarmLevel}, alarmId=${outcome.alarmId}`
+      );
+      return buildAck('alarmReport', id, CODES.SUCCESS);
+    }
     console.log(
       `[FSU] alarmReport 产生: gwId=${gwId}, serialNo=${p.serialNo}, level=${p.alarmLevel}, ` +
       `devId=${p.devId}, meterId=${p.meterId}` + (p.isHistory === 1 ? ' (历史告警)' : '')
     );
   } else {
-    // 消除必须同时匹配 gwId + devId + meterId + serialNo，避免关闭其他测点的告警
-    const target = await AlarmService.findUnresolvedBySerialNo(gwId, p.devId, p.meterId, p.serialNo);
-    if (!target) {
+    // 按 gwId + devId + meterId 查找该组合下全部未解决告警（不要求 serialNo/alarmLevel 与产生报文一致）。
+    // 正常只有一条；历史存量可能有多条重复未解决记录，必须全部消除，不能留下其他未解决记录。
+    const targets = await AlarmService.findAllUnresolvedByMeter(gwId, p.devId, p.meterId);
+    if (targets.length === 0) {
       console.log(
         `[FSU] alarmReport 消除但未找到匹配告警: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
         `serialNo=${p.serialNo}, level=${p.alarmLevel}, alarmTime=${p.alarmTime}, ` +
-        `clearTime=${p.clearTime ?? 0}（不关闭其他测点告警，按已消除处理）`
+        `clearTime=${p.clearTime ?? 0}（不关闭其他测点/其他告警类型，按已消除处理）`
       );
       return buildAck('alarmReport', id, CODES.SUCCESS);
     }
-    await AlarmService.resolveAlarm(target.id, null, clearTimeMs);
+    const outcome = await AlarmService.resolveUnresolvedByMeter(gwId, p.devId, p.meterId, clearTimeMs);
+    if (outcome.resolved === 0) {
+      console.log(
+        `[FSU] alarmReport 消除但未找到匹配告警: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
+        `serialNo=${p.serialNo}, level=${p.alarmLevel}, alarmTime=${p.alarmTime}, ` +
+        `clearTime=${p.clearTime ?? 0}（查询后记录已被消除，按已消除处理）`
+      );
+      return buildAck('alarmReport', id, CODES.SUCCESS);
+    }
+    const first = targets[0];
     console.log(
       `[FSU] alarmReport 消除: gwId=${gwId}, devId=${p.devId}, meterId=${p.meterId}, ` +
-      `serialNo=${p.serialNo}, alarmId=${target.id}` +
+      `serialNo=${p.serialNo}, level=${p.alarmLevel}, count=${outcome.resolved}, ` +
+      `alarmIds=${outcome.alarmIds.join(',')}` +
+      (targets.length > 1 ? `（历史存量重复未解决 ${targets.length} 条一并消除）` : '') +
+      (first.serial_no != null && String(first.serial_no) !== String(p.serialNo)
+        ? `（产生serialNo=${first.serial_no} 与消除serialNo不同仍消除）` : '') +
+      (first.alarm_level != null && first.alarm_level !== p.alarmLevel
+        ? `（产生level=${first.alarm_level} 与消除level不同仍消除）` : '') +
       (clearTimeMs ? `, clearTime=${new Date(clearTimeMs).toISOString()}` : '')
     );
   }

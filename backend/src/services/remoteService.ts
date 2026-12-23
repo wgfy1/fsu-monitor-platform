@@ -88,9 +88,9 @@ export interface RemoteGetAlarmResult extends RemoteResult {
    * 恒为 false：本轮**不**把查询结果写入平台 alarms 表。
    *
    * 原因（这是刻意的设计选择，不是漏实现）：
-   *   1) 协议 4.6 的响应只有 (devId, meterId, alarmTime)，**没有 serialNo、没有 alarmLevel**；
-   *      而平台既有去重/消除完全依赖 alarmReport 的 serialNo（AlarmService.findUnresolvedBySerialNo）。
-   *      用它建告警会无法与 alarmReport 的告警对齐 → 必然产生重复告警。
+   *   1) 协议 4.6 的响应只有 (devId, meterId, alarmTime)，是**当前实时状态快照**（无产生/消除事件、
+   *      无 serialNo/alarmLevel）；平台 alarms 记录的是 alarmReport 上报的告警事件。
+   *      用它建告警会无法与 alarmReport 的产生/消除事件对齐 → 必然产生重复或不一致记录。
    *   2) 平台告警链路的唯一数据源是"网关主动 alarmReport"，写入口在 handlers.handleAlarmReport
    *      → AlarmService.createAlarm → NotifyService 推送；多一个写入口会破坏该链路的语义
    *      （把"平台查询到的状态"混进"设备上报的告警事件"）。

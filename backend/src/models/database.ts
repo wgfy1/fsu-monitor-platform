@@ -118,6 +118,7 @@ export class Database {
       await this.dropLegacyDeviceData();
       await this.dropLegacyDeviceColumns();
       await this.createIndexesAsync();
+      await this.ensureAlarmUnresolvedUniqueness();
     });
 
     this.ready = migration
@@ -235,9 +236,10 @@ export class Database {
           resolved_at INTEGER,
           created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
           -- 厂家协议（4.4 告警上报）扩展字段，均为可空：
-          -- serial_no  = 厂家告警唯一标识（去重/关联依据）
+          -- serial_no  = 厂家原始告警序号（保留原始报文信息；不再参与唯一性/消除匹配）
           -- alarm_level= 告警级别 [1,5]
           -- is_history = 1 历史告警 / 0 非历史
+          -- 未解决告警唯一键：device_id + type + value（部分唯一索引见 ensureAlarmUnresolvedUniqueness）
           serial_no TEXT,
           alarm_level INTEGER,
           is_history INTEGER,
@@ -1011,12 +1013,174 @@ export class Database {
       ON alarm_push_logs(created_at DESC)
     `, '推送记录created_at索引');
 
-    // 厂家协议告警按 (device_id, serial_no) 做去重/关联查询，建索引避免全表扫描。
+    // 厂家协议告警按 (device_id, serial_no) 做追溯查询，建索引避免全表扫描。
     // 该索引在 addAlarmProtocolColumns() 之后创建（列必须先存在）。
     await run(`
       CREATE INDEX IF NOT EXISTS idx_alarms_device_serial
       ON alarms(device_id, serial_no)
     `, '告警serial_no索引');
+
+    // 未解决告警按 (device_id, type, value) 查找（唯一性规则），建覆盖索引
+    await run(`
+      CREATE INDEX IF NOT EXISTS idx_alarms_unresolved_key
+      ON alarms(device_id, type, value)
+      WHERE resolved = 0 AND value IS NOT NULL
+    `, '告警未解决唯一键索引');
+  }
+
+  /**
+   * 告警未解决唯一性：数据库层约束 + 存量重复识别
+   *
+   * 业务规则：同一设备(device_id) + 同一告警类型(type) + 同一测点(value)
+   * 最多只能存在一条未解决(resolved=0)告警。serial_no / alarm_level 不参与唯一性。
+   *
+   * 约束组成：
+   *   1) 触发器 trg_alarms_unresolved_unique_ins / _upd：无论存量是否已有重复行，
+   *      都拒绝任何产生新的重复未解决记录的写入（直接 SQL 也会被拦截）。
+   *      _upd 覆盖把已解决改回未解决，以及修改 device_id/type/value 造成的新重复。
+   *   2) 部分唯一索引 ux_alarms_unresolved_key：仅当存量**不存在**重复组时创建。
+   *      存量已有重复时**不创建**（CREATE UNIQUE INDEX 会因重复失败），
+   *      也**不修改/删除/关闭**任何历史记录；由触发器继续保护新写入，
+   *      并在启动日志中列出重复组供人工确认后清理（方案见 README）。
+   *
+   * 升级安全：触发器必须 DROP 后 CREATE（CREATE TRIGGER IF NOT EXISTS 不会替换
+   * 已存在的同名旧定义）；DROP/CREATE 在启动迁移阶段的事务内完成，任一失败整体回滚并
+   * 抛错（fail-fast），不会带病启动。
+   */
+  private async ensureAlarmUnresolvedUniqueness(): Promise<void> {
+    // 1) 重建触发器（旧定义必须被替换，不能使用 IF NOT EXISTS）：
+    //    - ins：新增未解决记录时做三字段重复检查；
+    //    - upd：把已解决改回未解决，或修改 device_id/type/value 引入重复时均拒绝，
+    //      且不阻止「未解决记录改 resolved=1」或普通字段更新。
+    await this.run('BEGIN TRANSACTION');
+    try {
+      await this.run('DROP TRIGGER IF EXISTS trg_alarms_unresolved_unique_ins');
+      await this.run(`
+        CREATE TRIGGER trg_alarms_unresolved_unique_ins
+        BEFORE INSERT ON alarms
+        WHEN NEW.resolved = 0 AND NEW.value IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'UNRESOLVED_ALARM_ALREADY_EXISTS')
+          WHERE EXISTS (
+            SELECT 1 FROM alarms
+            WHERE device_id = NEW.device_id
+              AND type = NEW.type
+              AND value = NEW.value
+              AND resolved = 0
+          );
+        END
+      `);
+      await this.run('DROP TRIGGER IF EXISTS trg_alarms_unresolved_unique_upd');
+      await this.run(`
+        CREATE TRIGGER trg_alarms_unresolved_unique_upd
+        BEFORE UPDATE OF resolved, device_id, type, value ON alarms
+        WHEN NEW.resolved = 0 AND NEW.value IS NOT NULL
+          AND (
+            OLD.resolved <> 0
+            OR OLD.device_id IS NOT NEW.device_id
+            OR OLD.type IS NOT NEW.type
+            OR OLD.value IS NOT NEW.value
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'UNRESOLVED_ALARM_ALREADY_EXISTS')
+          WHERE EXISTS (
+            SELECT 1 FROM alarms
+            WHERE device_id = NEW.device_id
+              AND type = NEW.type
+              AND value = NEW.value
+              AND resolved = 0
+              AND id <> NEW.id
+          );
+        END
+      `);
+      await this.run('COMMIT');
+    } catch (err) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
+    // 2) 只读识别存量重复未解决组（不改动任何行）
+    const dupGroups = await this.query(
+      `SELECT device_id, type, value, COUNT(*) AS count, GROUP_CONCAT(id) AS ids
+         FROM alarms
+        WHERE resolved = 0 AND value IS NOT NULL
+        GROUP BY device_id, type, value
+       HAVING COUNT(*) > 1
+        ORDER BY count DESC, device_id, type, value`
+    );
+
+    // 3) 对账部分唯一索引 ux_alarms_unresolved_key：
+    //    - 定义与三字段规则完全一致 → 保留（存量无重复时即可提供唯一约束）；
+    //    - 存在同名但定义不同的旧索引 → 删除（避免错误索引继续存在）；
+    //    - 存量**无**重复 → 按正确定义创建；
+    //    - 存量**有**重复 → 不创建唯一索引（避免 CREATE UNIQUE INDEX 失败），
+    //      继续由触发器保护新写入。
+    //    读取 / DROP / CREATE 在同一事务内，失败整体回滚，不会留下半完成状态。
+    await this.run('BEGIN TRANSACTION');
+    try {
+      const existingIndex = await this.get(
+        `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_alarms_unresolved_key'`
+      );
+      let needsCreate = dupGroups.length === 0;
+      if (existingIndex) {
+        const normalize = (sql: string) => String(sql || '')
+          .replace(/\s+/g, ' ')
+          .replace(/IF NOT EXISTS\s+/i, '')
+          .trim()
+          .toLowerCase();
+        const desired = normalize(`
+          CREATE UNIQUE INDEX ux_alarms_unresolved_key
+          ON alarms(device_id, type, value)
+          WHERE resolved = 0 AND value IS NOT NULL
+        `);
+        if (normalize(existingIndex.sql) !== desired) {
+          // 同名但定义不同的旧索引：无论是否存在存量重复都应清理，防止错误约束残留
+          await this.run('DROP INDEX IF EXISTS ux_alarms_unresolved_key');
+          needsCreate = dupGroups.length === 0;
+        } else {
+          // 定义已经正确：无需重复创建
+          needsCreate = false;
+        }
+      }
+      if (needsCreate) {
+        await this.run(`
+          CREATE UNIQUE INDEX IF NOT EXISTS ux_alarms_unresolved_key
+          ON alarms(device_id, type, value)
+          WHERE resolved = 0 AND value IS NOT NULL
+        `);
+      }
+      await this.run('COMMIT');
+    } catch (err) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
+    if (dupGroups.length > 0) {
+      const extraRows = dupGroups.reduce((n: number, g: any) => n + (Number(g.count) - 1), 0);
+      console.warn(
+        `[迁移] 检测到存量重复未解决告警: ${dupGroups.length} 组（多余记录 ${extraRows} 条）。` +
+        '不会自动删除、关闭或修改任何历史记录（不随机选择、不批量关闭）。'
+      );
+      for (const g of dupGroups.slice(0, 20)) {
+        console.warn(
+          `[迁移] 存量重复组: device_id=${g.device_id}, type=${g.type}, value=${g.value}, ` +
+          `count=${g.count}, ids=${g.ids}`
+        );
+      }
+      if (dupGroups.length > 20) {
+        console.warn(`[迁移] 其余 ${dupGroups.length - 20} 组未逐条打印，请使用重复检测 SQL 查看完整清单`);
+      }
+      console.warn(
+        '[迁移] 因存量重复未创建部分唯一索引 ux_alarms_unresolved_key；' +
+        '新写入仍由触发器 trg_alarms_unresolved_unique_ins/_upd 与事务保护。' +
+        '存量处理方式见 README「存量重复未解决告警的处理方式」，须经人工确认后执行。'
+      );
+      return;
+    }
+    console.log(
+      '[迁移] 告警未解决唯一约束已就绪: ux_alarms_unresolved_key + ' +
+      'trg_alarms_unresolved_unique_ins/_upd（device_id + type + value, resolved=0）'
+    );
   }
 
   // ============================================================

@@ -14,7 +14,13 @@ import { findDevName } from '../protocols/fsu/mapping';
  */
 export class AlarmService {
   /**
-   * 创建告警记录（厂家 FSU alarmReport / 门磁联动 调用）
+   * 创建告警记录（兼容旧调用方）
+   *
+   * 统一走 createAlarmIfAbsent 的三字段查重 + 事务 + 数据库约束保护，
+   * 不再有绕过查重的创建入口：
+   *   - 同 device_id + type + value 已有未解决告警时不新建、不推送，返回已有告警 ID；
+   *   - 真正新建时返回新告警 ID（与旧接口返回值兼容）；
+   *   - 查重/写入异常向上抛出，不吞错误。
    */
   static async createAlarm(
     deviceId: string,
@@ -25,8 +31,8 @@ export class AlarmService {
     source: string = 'MQTT',
     /**
      * 厂家协议扩展字段（可选，不影响既有调用方）
-     * 协议 4.4：serialNo 是告警唯一标识（去重/关联依据），alarmLevel 为告警级别[1,5]，
-     * alarmTime 为秒级时间戳（落库前已转毫秒）。isHistory 保留历史告警语义。
+     * 协议 4.4：serialNo / alarmLevel / alarmTime / isHistory 均原样保留落库，
+     * 但 serialNo、alarmLevel 不再参与告警唯一性判断与消除匹配。
      */
     protocol?: {
       serialNo?: number;
@@ -35,45 +41,148 @@ export class AlarmService {
       isHistory?: number;
     }
   ): Promise<number> {
-    try {
-      const sql = `
-        INSERT INTO alarms (device_id, type, severity, message, value, source,
-                            serial_no, alarm_level, is_history, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, strftime('%s','now')))
-      `;
-      const result = await database.run(sql, [
-        deviceId,
-        type,
-        severity,
-        message,
-        value,
-        source,
-        protocol?.serialNo ?? null,
-        protocol?.alarmLevel ?? null,
-        protocol?.isHistory ?? null,
-        // created_at 为秒级：协议 alarmTime 是秒级时间戳，直接使用（未提供时用当前时间）
-        protocol?.createdAtMs != null ? Math.floor(protocol.createdAtMs / 1000) : null
-      ]);
-      const alarmId = result.lastID || 0;
-      console.log(`告警创建成功: ${deviceId}, 类型: ${type}, 来源: ${source}, 消息: ${message}`);
+    const outcome = await AlarmService.createAlarmIfAbsent(
+      deviceId, type, severity, message, value, source, protocol
+    );
+    return outcome.created ? outcome.alarmId : (outcome.alarmId || 0);
+  }
 
-      // 异步挂接告警推送（钉钉/短信，含同源去重）；尽力而为，推送失败绝不影响告警主链路
-      // alarmLevel 一并透传：FSU 告警的 severity 只是"平台未定级"占位值，
-      // 推送文案要展示的是**厂家原始级别**。
-      if (alarmId > 0) {
-        void NotifyService.pushForAlarm(alarmId, {
-          deviceId, type, severity, message,
-          alarmLevel: protocol?.alarmLevel ?? null,
-          // serialNo 一并透传：它是协议 4.4 的告警唯一标识，
-          // 推送去重按它区分"同一条告警的重复上报"与"不同的实际告警"
-          serialNo: protocol?.serialNo ?? null,
-        }).catch((error) => console.error('告警推送未捕获异常:', error));
+  /**
+   * 仅在不存在未解决告警时创建（同一 device_id + type + value）
+   *
+   * 并发/数据库一致性：
+   *   - 查重与插入在同一个数据库事务内完成（Database.transaction 独占全局队列）；
+   *   - 数据库层另有触发器（trg_alarms_unresolved_unique_ins/_upd）与部分唯一索引
+   *     （ux_alarms_unresolved_key）强制约束；若唯一约束报错，回退为"重复已忽略"，
+   *     不抛出、不创建第二条，也不会打断同网关消息串行队列。
+   *   - 只有真正新建记录时才触发告警推送；重复上报不推送。
+   *
+   * @returns created=false 表示已存在未解决记录（existing 为已有记录）
+   */
+  static async createAlarmIfAbsent(
+    deviceId: string,
+    type: AlarmType,
+    severity: AlarmSeverity,
+    message: string,
+    value: string | null = null,
+    source: string = 'MQTT',
+    protocol?: {
+      serialNo?: number;
+      alarmLevel?: number;
+      createdAtMs?: number;
+      isHistory?: number;
+    }
+  ): Promise<{ created: boolean; alarmId: number; existing: Alarm | null }> {
+    try {
+      const outcome = await database.transaction(async () => {
+        if (value !== null) {
+          // 查重失败必须抛出，绝不能当成“没有未解决告警”继续插入
+          const existing = await AlarmService.findUnresolvedByMeterStrict(
+            deviceId, String(type), value
+          );
+          if (existing) {
+            return { created: false, alarmId: Number(existing.id) || 0, existing };
+          }
+        }
+        const alarmId = await AlarmService.insertAlarmRow(
+          deviceId, type, severity, message, value, source, protocol
+        );
+        return { created: true, alarmId, existing: null as Alarm | null };
+      }, 'alarm-create-if-absent');
+
+      if (outcome.created) {
+        console.log(`告警创建成功: ${deviceId}, 类型: ${type}, 来源: ${source}, 消息: ${message}`);
+        AlarmService.triggerAlarmPush(
+          outcome.alarmId, deviceId, type, severity, message, protocol
+        );
       }
-      return alarmId;
-    } catch (error) {
+      return outcome;
+    } catch (error: any) {
+      // 数据库唯一约束/触发器兜底：证明并发下已有同键未解决记录 → 按重复处理。
+      // 只有“唯一性冲突”才回退为重复；查询/插入的其他异常必须向上抛出。
+      // 同时不再触发推送（只有 created=true 才会推送），避免约束冲突下重复推送。
+      if (AlarmService.isUnresolvedUniqueViolation(error)) {
+        const existing = value !== null
+          ? await AlarmService.findUnresolvedByMeterStrict(deviceId, String(type), value)
+          : null;
+        return {
+          created: false,
+          alarmId: existing ? Number(existing.id) || 0 : 0,
+          existing,
+        };
+      }
       console.error('创建告警失败:', error);
       throw error;
     }
+  }
+
+  /** 内部：插入 alarms 行（保留原始协议字段），不触发推送 */
+  private static async insertAlarmRow(
+    deviceId: string,
+    type: AlarmType,
+    severity: AlarmSeverity,
+    message: string,
+    value: string | null,
+    source: string,
+    protocol?: {
+      serialNo?: number;
+      alarmLevel?: number;
+      createdAtMs?: number;
+      isHistory?: number;
+    }
+  ): Promise<number> {
+    const sql = `
+      INSERT INTO alarms (device_id, type, severity, message, value, source,
+                          serial_no, alarm_level, is_history, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, strftime('%s','now')))
+    `;
+    const result = await database.run(sql, [
+      deviceId,
+      type,
+      severity,
+      message,
+      value,
+      source,
+      protocol?.serialNo ?? null,
+      protocol?.alarmLevel ?? null,
+      protocol?.isHistory ?? null,
+      // created_at 为秒级：协议 alarmTime 是秒级时间戳，直接使用（未提供时用当前时间）
+      protocol?.createdAtMs != null ? Math.floor(protocol.createdAtMs / 1000) : null
+    ]);
+    return result.lastID || 0;
+  }
+
+  /** 内部：异步挂接告警推送（尽力而为，推送失败绝不影响告警主链路） */
+  private static triggerAlarmPush(
+    alarmId: number,
+    deviceId: string,
+    type: AlarmType,
+    severity: AlarmSeverity,
+    message: string,
+    protocol?: {
+      serialNo?: number;
+      alarmLevel?: number;
+      createdAtMs?: number;
+      isHistory?: number;
+    }
+  ): void {
+    // alarmLevel / serialNo 一并透传（推送文案展示厂家原始级别；推送去重按 serialNo）
+    if (alarmId > 0) {
+      void NotifyService.pushForAlarm(alarmId, {
+        deviceId, type, severity, message,
+        alarmLevel: protocol?.alarmLevel ?? null,
+        serialNo: protocol?.serialNo ?? null,
+      }).catch((error) => console.error('告警推送未捕获异常:', error));
+    }
+  }
+
+  /** 判断错误是否为「同键未解决告警已存在」的数据库约束错误 */
+  private static isUnresolvedUniqueViolation(error: any): boolean {
+    const message = String(error?.message ?? '');
+    const code = String(error?.code ?? '');
+    return message.includes('UNRESOLVED_ALARM_ALREADY_EXISTS')
+      || /UNIQUE constraint failed:\s*alarms\.device_id,\s*alarms\.type,\s*alarms\.value/i.test(message)
+      || code.includes('UNRESOLVED_ALARM_ALREADY_EXISTS');
   }
 
   /**
@@ -407,39 +516,132 @@ export class AlarmService {
   }
 
   /**
-   * 解决告警
-   * @param tenantId 租户ID：传入时仅解决该租户设备的告警
-   */
-  /**
-   * 按厂家协议四元组查找未解决告警：
-   *   device_id（gwId）+ type（devId）+ value（meterId）+ serial_no
+   * 告警唯一性查询：device_id（gwId）+ type（devId）+ value（meterId）+ resolved=0
    *
-   * 必须同时匹配测点：同一网关下不同测点可能使用相同 serialNo，
-   * 仅按 device_id + serial_no 匹配会把消除报文错误关闭到其他测点的告警。
+   * 业务规则：同一设备、同一测点、同一告警类型最多一条未解决告警。
+   * serial_no / alarm_level 不参与匹配。
+   *
+   * 严格版：查询异常向上抛出，绝不把“查询失败”当成“没有未解决告警”。
+   *
    * @returns 未解决的告警；不存在返回 null
+   */
+  static async findUnresolvedByMeter(
+    deviceId: string,
+    devId: string,
+    meterId: string
+  ): Promise<Alarm | null> {
+    return AlarmService.findUnresolvedByMeterStrict(deviceId, devId, meterId);
+  }
+
+  /**
+   * 严格版查重（用于创建/消除主链路）：查询异常向上抛出，
+   * 绝不把“查询失败”当成“没有未解决告警”。
+   */
+  private static async findUnresolvedByMeterStrict(
+    deviceId: string,
+    devId: string,
+    meterId: string
+  ): Promise<Alarm | null> {
+    const row = await database.get(
+      `SELECT * FROM alarms
+        WHERE device_id = ? AND type = ? AND value IS ? AND resolved = 0
+        ORDER BY id ASC LIMIT 1`,
+      [deviceId, devId, meterId]
+    );
+    return (row as Alarm) || null;
+  }
+
+  /**
+   * 查询同一三字段（device_id + type + value）下的**全部**未解决告警
+   *
+   * 正常数据下最多一条；历史存量可能存在多条（上线唯一约束前写入），
+   * 消除时必须全部处理，不能只消除一条而留下其他未解决记录。
+   * serial_no / alarm_level 不参与匹配。
+   *
+   * 严格版：查询异常向上抛出，调用方不得把查询失败当成“没有记录”。
+   */
+  static async findAllUnresolvedByMeter(
+    deviceId: string,
+    devId: string,
+    meterId: string
+  ): Promise<Alarm[]> {
+    const rows = await database.query(
+      `SELECT * FROM alarms
+        WHERE device_id = ? AND type = ? AND value IS ? AND resolved = 0
+        ORDER BY id ASC`,
+      [deviceId, devId, meterId]
+    );
+    return rows as Alarm[];
+  }
+
+  /**
+   * 兼容旧调用方的名称：内部已改为按三字段（device_id + type + value）查询，
+   * serialNo 参数仅为保持签名兼容而保留，不再参与匹配。
    */
   static async findUnresolvedBySerialNo(
     deviceId: string,
     devId: string,
     meterId: string,
-    serialNo: number
+    _serialNo?: number
   ): Promise<Alarm | null> {
-    try {
-      const row = await database.get(
-        `SELECT * FROM alarms
-          WHERE device_id = ? AND type = ? AND value = ? AND serial_no = ? AND resolved = 0
-          ORDER BY id DESC LIMIT 1`,
-        [deviceId, devId, meterId, serialNo]
-      );
-      return (row as Alarm) || null;
-    } catch (error) {
-      console.error('按 serialNo 查询告警失败:', error);
-      return null;
-    }
+    return AlarmService.findUnresolvedByMeter(deviceId, devId, meterId);
   }
 
   /**
-   * 解决告警
+   * 按三字段消除该组合下**所有**未解决告警（历史存量重复记录一并消除）
+   *
+   * - 只更新 resolved / resolved_at，不改动 serial_no / alarm_level / created_at 等原始字段；
+   * - 没有未解决记录时不执行任何 UPDATE；
+   * - 只匹配同一个 device_id + type + value，不影响其他设备、测点、告警类型；
+   * - resolved_at 使用调用方给定的毫秒时间（厂家 clearTime×1000），未传时用当前毫秒时间；
+   * - 在事务内完成「查询 → 更新」，保证计数与实际更新的行一致。
+   *
+   * @returns resolved=本次实际标记为已解决的条数；alarmIds=被消除的告警 id 列表
+   */
+  static async resolveUnresolvedByMeter(
+    deviceId: string,
+    devId: string,
+    meterId: string,
+    resolvedAtMs?: number
+  ): Promise<{ resolved: number; alarmIds: number[]; resolvedAt: number }> {
+    const resolvedAt = resolvedAtMs != null && Number.isFinite(resolvedAtMs) ? resolvedAtMs : Date.now();
+    return database.transaction(async () => {
+      const rows = await database.query(
+        `SELECT id FROM alarms
+          WHERE device_id = ? AND type = ? AND value IS ? AND resolved = 0
+          ORDER BY id ASC`,
+        [deviceId, devId, meterId]
+      );
+      const alarmIds = rows.map((r: any) => Number(r.id));
+      if (alarmIds.length === 0) {
+        return { resolved: 0, alarmIds: [], resolvedAt };
+      }
+
+      const result = await database.run(
+        `UPDATE alarms SET resolved = 1, resolved_at = ?
+          WHERE device_id = ? AND type = ? AND value IS ? AND resolved = 0`,
+        [resolvedAt, deviceId, devId, meterId]
+      );
+      const resolved = result.changes || 0;
+      if (resolved > 0) {
+        console.log(
+          `告警已解决(按设备+类型+测点): device_id=${deviceId}, type=${devId}, value=${meterId}, ` +
+          `count=${resolved}, ids=${alarmIds.join(',')}`
+        );
+      }
+      return { resolved, alarmIds, resolvedAt };
+    }, 'alarm-resolve-group');
+  }
+
+  /**
+   * 解决告警（Web 手动消除入口 / 兼容旧调用方）
+   *
+   * 兼容存量重复记录：同一 device_id + type + value 下存在多条未解决记录时，
+   * 消除其中任意一条的同时，将该组合下全部未解决记录一并标记为已解决
+   * （只更新 resolved / resolved_at，保留原始序号、级别、产生时间）。
+   * 仅更新未解决记录：不存在未解决记录时不执行 UPDATE 并返回 false。
+   * value 为 NULL 的历史非厂家告警不按三字段分组，仅按 id 消除。
+   *
    * @param resolvedAtMs 消除时间（毫秒，可选）
    *   厂家协议 4.4 alarmFlag=0 时若携带 clearTime（秒级），
    *   用协议给的消除时间落库；不传时用当前时间（保持既有行为）
@@ -450,20 +652,39 @@ export class AlarmService {
     resolvedAtMs?: number
   ): Promise<boolean> {
     try {
-      // 优先使用协议给出的消除时间（厂家 alarmFlag=0 的 clearTime），未提供时用当前时间
       const resolvedAt = resolvedAtMs != null && Number.isFinite(resolvedAtMs) ? resolvedAtMs : Date.now();
-      const sql = tenantId
-        ? `UPDATE alarms SET resolved = 1, resolved_at = ? WHERE id = ? AND device_id IN (SELECT id FROM devices WHERE tenant_id = ?)`
-        : `UPDATE alarms SET resolved = 1, resolved_at = ? WHERE id = ?`;
-      const result = await database.run(sql, tenantId ? [resolvedAt, alarmId, tenantId] : [resolvedAt, alarmId]);
-      const affected = result.changes || 0;
+      const target = tenantId
+        ? await database.get(
+            `SELECT id, device_id, type, value FROM alarms
+              WHERE id = ? AND device_id IN (SELECT id FROM devices WHERE tenant_id = ?)`,
+            [alarmId, tenantId]
+          )
+        : await database.get(
+            `SELECT id, device_id, type, value FROM alarms WHERE id = ?`,
+            [alarmId]
+          );
+      if (!target) return false;
 
-      if (affected > 0) {
-        console.log(`告警已解决: ID=${alarmId}`);
-        return true;
+      // 旧物模型告警 value 可能为 NULL：不按三字段分组，仅消除本条
+      if (target.value == null) {
+        const result = await database.run(
+          `UPDATE alarms SET resolved = 1, resolved_at = ? WHERE id = ? AND resolved = 0`,
+          [resolvedAt, alarmId]
+        );
+        if ((result.changes || 0) > 0) {
+          console.log(`告警已解决: ID=${alarmId}`);
+          return true;
+        }
+        return false;
       }
 
-      return false;
+      const outcome = await AlarmService.resolveUnresolvedByMeter(
+        String(target.device_id),
+        String(target.type),
+        String(target.value),
+        resolvedAt
+      );
+      return outcome.resolved > 0;
     } catch (error) {
       console.error('解决告警失败:', error);
       throw error;

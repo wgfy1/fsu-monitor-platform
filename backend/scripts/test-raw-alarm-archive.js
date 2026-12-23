@@ -118,7 +118,9 @@ function alarmBody(overrides = {}) {
       alarmLevel: 2,
       alarmTime: Math.floor(Date.now() / 1000),
       devId: '1246001',
-      meterId: '1',
+      // 每个用例使用独立测点，避免新唯一性规则（device+type+meterId 只允许
+      // 一条未解决告警）把本脚本后续用例的成功告警误判为重复上报。
+      meterId: overrides.meterId ?? `arch-${Math.random().toString(16).slice(2)}`,
       serialNo: overrides.serialNo ?? 9000000,
       isHistory: 0,
       ...(overrides.params ?? {}),

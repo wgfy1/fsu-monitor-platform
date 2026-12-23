@@ -395,16 +395,17 @@ function stopBackend() {
   gw.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: alarmTimeSec, serialNo: serial, devId: '1843001', meterId: '12160021001' });
   await sleep(600);
   const dupCount = await dbAll('SELECT id FROM alarms WHERE device_id = ? AND serial_no = ?', [GW.norm, String(serial)]);
-  check('10 重复 serialNo 不重复建告警（按 serialNo 去重）', 1, dupCount.length);
+  check('10 重复产生不重复建告警（同设备+类型+测点未解决唯一）', 1, dupCount.length);
 
   // 9. alarmFlag=0 消除（使用 clearTime）
+  // 新规则：消除不使用 serialNo/alarmLevel 匹配，这里刻意使用不同 serialNo/alarmLevel
   const clearSec = Math.floor(Date.now() / 1000);
-  const cl = gw.alarmReport({ alarmFlag: 0, alarmLevel: 2, alarmTime: alarmTimeSec, clearTime: clearSec, serialNo: serial, devId: '1843001', meterId: '12160021001' });
+  const cl = gw.alarmReport({ alarmFlag: 0, alarmLevel: 3, alarmTime: alarmTimeSec, clearTime: clearSec, serialNo: 5002, devId: '1843001', meterId: '12160021001' });
   const clAck = await gw.waitFor((r) => r.body && r.body.id === cl.id);
   await sleep(400);
   const resolved = await dbGet('SELECT resolved, resolved_at FROM alarms WHERE device_id = ? AND serial_no = ?', [GW.norm, String(serial)]);
   // alarms.resolved_at 既有约定为毫秒（既有代码 Date.now()），故按 ms 断言
-  check('9 alarmReport 消除：按 serialNo 消除并使用协议 clearTime',
+  check('9 alarmReport 消除：按 device_id+type+value 消除并使用协议 clearTime（serialNo/alarmLevel 不同仍消除）',
     { code: 0, resolved: 1, resolvedAt: clearSec * 1000 }, { code: clAck.body.code, resolved: resolved.resolved, resolvedAt: resolved.resolved_at });
 
   // ============ 11. getData（平台下行 + 响应关联） ============
@@ -553,6 +554,68 @@ function stopBackend() {
   check('27 中文 UTF-8 报文正确解析入库（无乱码）',
     { exists: true, noMojibake: true },
     { exists: !!cnAlarm, noMojibake: !!cnAlarm && !cnAlarm.message.includes('�') });
+
+  // ============ 27b. 三字段唯一性规则（协议层端到端） ============
+  // 同设备 + 同 devId + 同 meterId：serialNo/alarmLevel 不同仍只保留一条未解决；
+  // 消除报文 serialNo/alarmLevel 不同仍能消除；不同测点/不同 devType 互不影响。
+  {
+    const uDev = '1843001';
+    const uMeterA = '12160029901';
+    const uMeterB = '12160029902';
+    const uAlarmTime = Math.floor(Date.now() / 1000) - 30;
+
+    // 测试1：不同 serialNo / alarmLevel 重复产生 → 只有一条未解决
+    gw.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: uAlarmTime, serialNo: 6101, devId: uDev, meterId: uMeterA });
+    await sleep(250);
+    gw.alarmReport({ alarmFlag: 1, alarmLevel: 3, alarmTime: uAlarmTime, serialNo: 6102, devId: uDev, meterId: uMeterA });
+    await sleep(400);
+    const uRowsA = await dbAll(
+      'SELECT id, serial_no, alarm_level, resolved FROM alarms WHERE device_id = ? AND type = ? AND value = ? AND resolved = 0',
+      [GW.norm, uDev, uMeterA]
+    );
+    check('27b 重复产生（serialNo/alarmLevel 不同）只保留一条未解决且原始字段为首次值',
+      { count: 1, serialNo: '6101', level: 2 },
+      { count: uRowsA.length, serialNo: uRowsA[0] && uRowsA[0].serial_no, level: uRowsA[0] && uRowsA[0].alarm_level });
+
+    // 测试6：同设备不同类型/不同测点可同时存在
+    gw.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: uAlarmTime, serialNo: 6101, devId: uDev, meterId: uMeterB });
+    gw.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: uAlarmTime, serialNo: 6101, devId: '1843999', meterId: uMeterA });
+    await sleep(400);
+    const uOtherMeter = await dbAll(
+      'SELECT id FROM alarms WHERE device_id = ? AND type = ? AND value = ? AND resolved = 0',
+      [GW.norm, uDev, uMeterB]
+    );
+    const uOtherType = await dbAll(
+      'SELECT id FROM alarms WHERE device_id = ? AND type = ? AND value = ? AND resolved = 0',
+      [GW.norm, '1843999', uMeterA]
+    );
+    check('27c 不同测点 / 不同告警类型可各自存在一条未解决记录（互不抑制）',
+      { otherMeter: 1, otherType: 1 }, { otherMeter: uOtherMeter.length, otherType: uOtherType.length });
+
+    // 测试3+4：消除时 serialNo/alarmLevel 与产生报文均不同 → 唯一未解决被消除
+    const uClearSec = Math.floor(Date.now() / 1000);
+    gw.alarmReport({
+      alarmFlag: 0, alarmLevel: 4, alarmTime: uAlarmTime, clearTime: uClearSec,
+      serialNo: 6103, devId: uDev, meterId: uMeterA,
+    });
+    await sleep(400);
+    const uAfter = await dbAll(
+      'SELECT id, resolved, resolved_at FROM alarms WHERE device_id = ? AND type = ? AND value = ?',
+      [GW.norm, uDev, uMeterA]
+    );
+    const uStillB = await dbAll(
+      'SELECT id FROM alarms WHERE device_id = ? AND type = ? AND value = ? AND resolved = 0',
+      [GW.norm, uDev, uMeterB]
+    );
+    check('27d 消除（serialNo/alarmLevel 不同）关闭唯一未解决记录并按 clearTime 落库，且不影响其他测点',
+      { records: 1, resolved: 1, resolvedAt: uClearSec * 1000, meterBUnresolved: 1 },
+      {
+        records: uAfter.length,
+        resolved: uAfter[0] && uAfter[0].resolved,
+        resolvedAt: uAfter[0] && uAfter[0].resolved_at,
+        meterBUnresolved: uStillB.length,
+      });
+  }
 
   // ============ 28. isFull = 0 与 "0" ============
   await gw.dataReport({ devId: 'devStr', meters: [{ meterId: 'm', value: '1' }], isFull: '0' });
@@ -1087,14 +1150,15 @@ function stopBackend() {
     { type: dRow && dRow.type, severity: dRow && dRow.severity, level: dRow && dRow.alarm_level });
 
   // 换掉字典里的点位名称：平台不改一行代码，显示即随之变化
+  // 使用独立测点：新规则下同设备+类型+测点已有未解决告警会被抑制
   publishDict([
     { devId: '1246001', devName: '门磁_CT_JJ.json', meters: [
-      { meterId: '12160021001', meterName: '厂家改过的点位名', meterType: 2 },
+      { meterId: '12160021002', meterName: '厂家改过的点位名', meterType: 2 },
     ] },
   ], 'd2');
   await sleep(700);
   const dSerial2 = 9102;
-  const dRpt2 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 3, alarmTime: Math.floor(Date.now() / 1000), serialNo: dSerial2, devId: '1246001', meterId: '12160021001' });
+  const dRpt2 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 3, alarmTime: Math.floor(Date.now() / 1000), serialNo: dSerial2, devId: '1246001', meterId: '12160021002' });
   await gw3.waitFor((r) => r.body && r.body.id === dRpt2.id);
   await sleep(400);
   const dRow2 = await dbGet('SELECT message FROM alarms WHERE device_id = ? AND serial_no = ?', [GW.norm, String(dSerial2)]);
@@ -1118,9 +1182,11 @@ function stopBackend() {
     });
 
   // 厂家 alarmLevel 1~5 全部原样保留
+  // 使用 5 个不同测点：新规则下同测点同类型已有未解决告警时后续不同级别会被抑制
   const lvSerials = [9201, 9202, 9203, 9204, 9205];
+  const lvMeters = ['12160021011', '12160021012', '12160021013', '12160021014', '12160021015'];
   for (let i = 0; i < 5; i++) {
-    gw3.alarmReport({ alarmFlag: 1, alarmLevel: i + 1, alarmTime: Math.floor(Date.now() / 1000), serialNo: lvSerials[i], devId: '1246001', meterId: '12160021001' });
+    gw3.alarmReport({ alarmFlag: 1, alarmLevel: i + 1, alarmTime: Math.floor(Date.now() / 1000), serialNo: lvSerials[i], devId: '1246001', meterId: lvMeters[i] });
   }
   await sleep(1000);
   const lvRows = await dbAll(
@@ -1228,9 +1294,11 @@ function stopBackend() {
 
   // E5：按 devId 精确过滤 / 「全部」不过滤
   const eSerialA = 9401, eSerialB = 9402;
-  const eA = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: eSerialA, devId: '1246001', meterId: '12160021001' });
+  // 使用独立测点：新规则下同设备+类型+测点已有未解决告警会被抑制
+  // （1246001/2060001 之前已有未解决记录）
+  const eA = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: eSerialA, devId: '1246001', meterId: '12160021041' });
   await gw3.waitFor((r) => r.body && r.body.id === eA.id);
-  const eB = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 5, alarmTime: Math.floor(Date.now() / 1000), serialNo: eSerialB, devId: '2060001', meterId: '22060021001' });
+  const eB = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 5, alarmTime: Math.floor(Date.now() / 1000), serialNo: eSerialB, devId: '2060001', meterId: '22060021041' });
   await gw3.waitFor((r) => r.body && r.body.id === eB.id);
   await sleep(500);
 
@@ -1266,6 +1334,7 @@ function stopBackend() {
     });
 
   // E7：推送去重按厂家 serialNo 区分 —— 同一子设备的不同告警不得互相抑制
+  // 使用两个全新测点：新规则下同测点同类型已有未解决告警时会产生重复抑制
   const http = require('http');
   const hook = http.createServer((_q, s) => {
     s.setHeader('Content-Type', 'application/json');
@@ -1283,13 +1352,13 @@ function stopBackend() {
     "SELECT COUNT(*) c FROM alarm_push_logs WHERE device_id = ? AND action = 'alarm' AND status = 'success'", [GW.norm]
   )).c;
 
-  const p1 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021001' });
+  const p1 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021031' });
   await gw3.waitFor((r) => r.body && r.body.id === p1.id);
   await sleep(1200);
   const push1 = await pushCount();
 
   // 同一子设备(1246001)、不同 meterId、不同 serialNo → 必须各自推送，不能被前一条抑制
-  const p2 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 4, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9502, devId: '1246001', meterId: '13160016001' });
+  const p2 = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 4, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9502, devId: '1246001', meterId: '12160021032' });
   await gw3.waitFor((r) => r.body && r.body.id === p2.id);
   await sleep(1200);
   const push2 = await pushCount();
@@ -1298,10 +1367,10 @@ function stopBackend() {
     { config: cfgRes.code, first: push1, second: push2 });
 
   // 同一条告警（同 serialNo）先消除再产生 → 告警行会新建，但推送应在去重窗口内被抑制
-  const clear1 = gw3.alarmReport({ alarmFlag: 0, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021001' });
+  const clear1 = gw3.alarmReport({ alarmFlag: 0, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021031' });
   await gw3.waitFor((r) => r.body && r.body.id === clear1.id);
   await sleep(400);
-  const again = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021001' });
+  const again = gw3.alarmReport({ alarmFlag: 1, alarmLevel: 2, alarmTime: Math.floor(Date.now() / 1000), serialNo: 9501, devId: '1246001', meterId: '12160021031' });
   await gw3.waitFor((r) => r.body && r.body.id === again.id);
   await sleep(1200);
   const push3 = await pushCount();
@@ -1361,11 +1430,12 @@ function stopBackend() {
     });
 
   // ---- G2 同一子设备的真实告警：照常入库 + 推送 ----
+  // 使用独立测点：新规则下同设备+类型+测点已有未解决告警会被抑制
   const pushBeforeG2 = await pushTotalRows();
   const gRealSerial = 9602;
   const gReal = gw3.alarmReport({
     alarmFlag: 1, alarmLevel: 3, alarmTime: Math.floor(Date.now() / 1000),
-    serialNo: gRealSerial, devId: '1246001', meterId: '12160021001',
+    serialNo: gRealSerial, devId: '1246001', meterId: '12160021051',
   });
   const gRealAck = await gw3.waitFor((r) => r.body && r.body.id === gReal.id);
   await sleep(1500);

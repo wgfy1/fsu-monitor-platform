@@ -65,7 +65,7 @@ export interface Alarm {
   created_at: number;
   device_name?: string;
   location?: string;
-  /** 厂家协议告警唯一标识（协议 4.4 serialNo），非厂家告警为 null */
+  /** 厂家协议原始告警序号（协议 4.4 serialNo，原样保留），非厂家告警为 null；不参与唯一性判断 */
   serial_no?: string | number | null;
   /** 厂家协议告警级别 [1,5]（协议 4.4 alarmLevel），非厂家告警为 null */
   alarm_level?: number | null;
