@@ -16,7 +16,10 @@
 # ⚠️ TOCTOU：普通 GNU tar 解压无法消除「检查后父目录被替换为符号链接」的竞态。
 #    本脚本采用 fail-closed（无法确认安全即拒绝），但不声称已彻底消除。
 #
-# 安全约束：本脚本不创建、不迁移、不删除、不覆盖生产数据库。
+# 安全约束：本脚本不恢复/覆盖生产数据库备份，不修改业务数据；
+#           仅在「已尝试启动新版容器」且部署失败自动回滚时，于启动旧版容器前
+#           对当前数据库执行功能004 schema 补偿（仅删除新增的告警唯一性触发器与
+#           部分唯一索引，不删除/不修改任何告警记录，保留普通查询索引）。
 # ============================================================
 set -Eeuo pipefail
 
@@ -60,6 +63,7 @@ CODE_REPLACE_STARTED=0
 CODE_RESTORED=0
 
 # 回滚状态机（not_run | success | failure | partial）
+DB_RB_STATE="not_run"
 CONTAINER_RB_STATE="not_run"
 CODE_RESTORE_STATE="not_run"
 FILE_CLEAN_STATE="not_run"
@@ -933,6 +937,248 @@ check_single_path() {
 }
 
 # ============================================================
+# 回滚：停止新版容器（数据库 schema 补偿前必须先停止写入方）
+# ============================================================
+stop_backend_for_rollback() {
+  local running
+  if ! docker inspect fsu-backend >/dev/null 2>&1; then
+    printf '[回滚-停止容器] fsu-backend 容器不存在（未创建或已移除），视为已停止。\n' >&2
+    return 0
+  fi
+  if ! compose stop backend >/dev/null 2>&1; then
+    if ! docker stop fsu-backend >/dev/null 2>&1; then
+      printf '[回滚-停止容器失败] 无法停止 fsu-backend。\n' >&2
+      return 1
+    fi
+  fi
+  running="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
+  if [[ "$running" == "true" ]]; then
+    printf '[回滚-停止容器失败] fsu-backend 仍在运行（Running=true）。\n' >&2
+    return 1
+  fi
+  printf '[回滚-停止容器] fsu-backend 已停止（Running=%s）。\n' "${running:-unknown}" >&2
+  return 0
+}
+
+# ============================================================
+# 回滚：功能004 数据库 schema 补偿
+#   - 仅删除：trg_alarms_unresolved_unique_ins / trg_alarms_unresolved_unique_upd
+#             ux_alarms_unresolved_key（部分唯一索引，若存在）
+#   - 保留 idx_alarms_unresolved_key（普通查询索引）
+#   - 不删除/不修改任何 alarms 记录，不恢复旧备份
+#   - 单事务执行；失败 ROLLBACK；提交后校验对象不存在、integrity_check=ok、
+#     alarms 总行数前后一致；任一失败返回非 0
+# ============================================================
+rollback_db_schema_compat() {
+  if [[ -L "$PROD_DATA_DIR" || ! -d "$PROD_DATA_DIR" ]]; then
+    printf '[DB补偿失败] 数据目录不存在或是符号链接：%s\n' "$PROD_DATA_DIR" >&2
+    return 1
+  fi
+  if [[ -L "$PROD_DB" || ! -f "$PROD_DB" || ! -s "$PROD_DB" ]]; then
+    printf '[DB补偿失败] 数据库文件不存在、为空或是符号链接：%s\n' "$PROD_DB" >&2
+    return 1
+  fi
+  if ! python3 - "$PROD_DB" <<'PY_ROLLBACK_ALARM_SCHEMA'
+import sqlite3, sys
+
+db_path = sys.argv[1]
+TRIGGERS = ("trg_alarms_unresolved_unique_ins", "trg_alarms_unresolved_unique_upd")
+UNIQUE_INDEX = "ux_alarms_unresolved_key"
+
+def fail(msg):
+    print("[DB补偿失败] " + msg, file=sys.stderr)
+    raise SystemExit(1)
+
+con = None
+try:
+    try:
+        con = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+        con.execute("PRAGMA busy_timeout=30000")
+    except Exception as e:
+        fail("无法打开数据库：%s" % e)
+
+    try:
+        before_count = int(con.execute("SELECT COUNT(*) FROM alarms").fetchone()[0])
+    except Exception as e:
+        fail("无法读取 alarms 行数（表结构异常？）：%s" % e)
+
+    # BEGIN IMMEDIATE 获取写锁：若仍有其他进程占用写锁，会在 busy_timeout 后失败
+    try:
+        con.execute("BEGIN IMMEDIATE")
+    except Exception as e:
+        fail("无法取得数据库写锁（可能有其他进程正在写库）：%s" % e)
+
+    try:
+        con.execute("DROP TRIGGER IF EXISTS trg_alarms_unresolved_unique_ins")
+        con.execute("DROP TRIGGER IF EXISTS trg_alarms_unresolved_unique_upd")
+        con.execute("DROP INDEX IF EXISTS ux_alarms_unresolved_key")
+        con.execute("COMMIT")
+    except Exception as e:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
+        fail("补偿事务失败已回滚：%s" % e)
+
+    try:
+        remaining = [r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (?, ?)",
+            TRIGGERS).fetchall()]
+        if remaining:
+            fail("补偿后触发器仍然存在：%s" % remaining)
+        idx_row = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name=?",
+            (UNIQUE_INDEX,)).fetchone()
+        if idx_row:
+            fail("补偿后唯一索引仍然存在：%s" % UNIQUE_INDEX)
+        ic_row = con.execute("PRAGMA integrity_check").fetchone()
+        if not ic_row or ic_row[0] != "ok":
+            fail("integrity_check 未通过：%s" % (ic_row[0] if ic_row else "no result"))
+        after_count = int(con.execute("SELECT COUNT(*) FROM alarms").fetchone()[0])
+        if after_count != before_count:
+            fail("alarms 行数发生变化：before=%d after=%d" % (before_count, after_count))
+        print("[DB补偿] 功能004 schema 补偿成功：已删除两个触发器与唯一索引（若存在）；"
+              "alarms 行数 %d 不变；integrity_check=ok" % after_count)
+    except SystemExit:
+        raise
+    except Exception as e:
+        fail("补偿后验证异常：%s" % e)
+finally:
+    if con is not None:
+        con.close()
+PY_ROLLBACK_ALARM_SCHEMA
+  then
+    printf '[DB补偿失败] 功能004 schema 补偿未通过验证。\n' >&2
+    return 1
+  fi
+  return 0
+}
+
+# ============================================================
+# 回滚：检测旧代码（部署前代码备份）是否包含功能004迁移实现
+#   - 依赖部署前生成的 CODE_BACKUP（code.pre-deploy-<STAMP>.tar.gz），
+#     该备份是在解压新代码之前从 APP_DIR 打包的旧版本代码。
+#   - 输出状态（stdout）：has | no | unknown
+#       has     = 旧代码包含 ensureAlarmUnresolvedUniqueness 或功能004对象名称
+#       no      = 旧代码结构可识别且不含功能004迁移标记
+#       unknown = 备份缺失/损坏/路径不匹配/结构无法识别（调用方必须 fail-closed）
+#   - 检测仅读取归档与源码文本，不读写数据库，不改动 APP_DIR。
+# ============================================================
+detect_rollback_target_feature004() {
+  local state
+  if [[ "$CODE_BACKUP_READY" != "1" || -L "$CODE_BACKUP" || ! -f "$CODE_BACKUP" || ! -s "$CODE_BACKUP" ]]; then
+    printf '[回滚-目标版本检测] 旧代码备份不可用（未生成/缺失/为空/符号链接）：%s → fail-closed\n' \
+      "$CODE_BACKUP" >&2
+    echo "unknown"
+    return 0
+  fi
+  if ! state="$(python3 - "$CODE_BACKUP" <<'PY_DETECT_ROLLBACK_TARGET_FEATURE004'
+import re, sys, tarfile, os
+
+backup = sys.argv[1]
+FEATURE_MARKERS = (
+    "ensureAlarmUnresolvedUniqueness",
+    "trg_alarms_unresolved_unique_ins",
+    "trg_alarms_unresolved_unique_upd",
+    "ux_alarms_unresolved_key",
+)
+
+def finish(state, reason):
+    print("[回滚-目标版本检测] " + reason, file=sys.stderr)
+    print(state)
+    raise SystemExit(0)
+
+def has_feature(text):
+    return any(k in text for k in FEATURE_MARKERS)
+
+if not os.path.isfile(backup) or os.path.islink(backup):
+    finish("unknown", "旧代码备份不存在或不是普通文件: %s" % backup)
+
+try:
+    tf = tarfile.open(backup, "r:gz")
+except Exception as e:
+    finish("unknown", "无法打开旧代码备份归档: %s" % e)
+
+try:
+    members = tf.getmembers()
+except Exception as e:
+    finish("unknown", "无法读取旧代码备份成员列表: %s" % e)
+
+db_member = None
+ts_members = []
+seen = set()
+for m in members:
+    name = m.name
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        continue
+    parts = name.split("/")
+    if name.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        finish("unknown", "旧代码备份包含非法路径: %r" % m.name)
+    if name in seen:
+        finish("unknown", "旧代码备份包含重复路径: %r" % name)
+    seen.add(name)
+    if name == "backend/src/models/database.ts":
+        db_member = m
+    if name.startswith("backend/src/") and name.endswith(".ts"):
+        ts_members.append((name, m))
+
+if db_member is None:
+    finish("unknown", "旧代码备份中未找到 backend/src/models/database.ts")
+if not db_member.isfile() or db_member.issym() or db_member.islnk():
+    finish("unknown", "backend/src/models/database.ts 不是普通文件")
+if not ts_members:
+    finish("unknown", "旧代码备份中没有 backend/src 下的 TypeScript 源文件")
+
+try:
+    f = tf.extractfile(db_member)
+    if f is None:
+        raise IOError("extractfile returned None")
+    db_text = f.read(20 * 1024 * 1024).decode("utf-8")
+except Exception as e:
+    finish("unknown", "无法读取/解码 backend/src/models/database.ts: %s" % e)
+
+if not (re.search(r"\bclass\s+Database\b", db_text)
+        and re.search(r"\binitTablesAsync\s*\(", db_text)
+        and re.search(r"\bcreateIndexesAsync\s*\(", db_text)):
+    finish("unknown", "backend/src/models/database.ts 结构与已知数据库模块不符（无法可靠判定版本）")
+
+if has_feature(db_text):
+    finish("has", "旧代码 backend/src/models/database.ts 包含功能004迁移实现或对象名称")
+
+for name, m in ts_members:
+    if name == "backend/src/models/database.ts":
+        continue
+    if not m.isfile() or m.issym() or m.islnk():
+        finish("unknown", "旧代码备份成员 %s 不是普通文件" % name)
+    try:
+        f = tf.extractfile(m)
+        if f is None:
+            raise IOError("extractfile returned None")
+        text = f.read(20 * 1024 * 1024).decode("utf-8")
+    except Exception as e:
+        finish("unknown", "无法读取/解码旧代码源文件 %s: %s" % (name, e))
+    if has_feature(text):
+        finish("has", "旧代码源文件 %s 包含功能004迁移实现或对象名称" % name)
+
+finish("no", "旧代码 backend/src 源文件不含功能004迁移实现或对象名称")
+PY_DETECT_ROLLBACK_TARGET_FEATURE004
+  )"; then
+    printf '[回滚-目标版本检测] 解析旧代码备份失败 → fail-closed\n' >&2
+    echo "unknown"
+    return 0
+  fi
+  case "$state" in
+    has|no) echo "$state" ;;
+    *)
+      printf '[回滚-目标版本检测] 无法识别的检测结果：%s → fail-closed\n' "$state" >&2
+      echo "unknown" ;;
+  esac
+  return 0
+}
+
+# ============================================================
 # 容器回滚
 # ============================================================
 rollback_container() {
@@ -943,6 +1189,57 @@ rollback_container() {
   [[ "$ROLLBACK_IN_PROGRESS" == "1" ]] && { printf '[回滚] 已在进行中。\n' >&2; return 1; }
   ROLLBACK_IN_PROGRESS=1
   ROLLBACK_RAN=1
+
+  # ---------- 0) 数据库 schema 补偿（仅当已尝试启动新版容器，migration 可能已执行） ----------
+  # 先根据部署前代码备份判断回滚目标（旧代码）是否包含功能004：
+  #   no      -> 执行 schema 补偿（删除 004 新增对象）
+  #   has     -> 保留 004 对象（旧版本仍需要），只停止新版容器
+  #   unknown -> fail-closed：不删除对象、不启动旧版，保留现场
+  # 补偿未成功或目标无法判定前禁止恢复旧镜像/启动旧版容器，也禁止继续代码恢复覆盖现场。
+  if [[ "$UP_ATTEMPTED" == "1" ]]; then
+    local target_feature004=""
+    printf '\n[自动回滚-数据库] 检测回滚目标旧代码是否包含功能004...\n' >&2
+    target_feature004="$(detect_rollback_target_feature004)"
+    if [[ "$target_feature004" == "unknown" ]]; then
+      printf '[自动回滚-数据库] 旧代码版本无法可靠判定，按 fail-closed 处理：不删除数据库对象、不启动旧版容器。\n' >&2
+      if ! stop_backend_for_rollback; then
+        printf '[回滚-停止容器] 无法停止新版容器；保留现场，需人工处理。\n' >&2
+      fi
+      DB_RB_STATE="failure"
+    elif [[ "$target_feature004" == "no" ]]; then
+      printf '[自动回滚-数据库] 旧代码不含功能004：停止新版容器并执行功能004 schema 补偿...\n' >&2
+      if ! stop_backend_for_rollback; then
+        printf '[数据库补偿失败] 无法确认新版容器已停止。保留现场，不启动旧版容器。\n' >&2
+        DB_RB_STATE="failure"
+      elif ! rollback_db_schema_compat; then
+        printf '[数据库补偿失败] 功能004 schema 补偿未通过。保留现场，不启动旧版容器。\n' >&2
+        DB_RB_STATE="failure"
+      else
+        DB_RB_STATE="success"
+      fi
+    else
+      # has：旧代码包含功能004，保留两个触发器与唯一索引
+      printf '[自动回滚-数据库] 旧代码包含功能004：保留两个触发器与唯一索引，跳过 schema 补偿；停止新版容器...\n' >&2
+      if ! stop_backend_for_rollback; then
+        printf '[数据库补偿失败] 无法确认新版容器已停止。保留现场，不启动旧版容器。\n' >&2
+        DB_RB_STATE="failure"
+      else
+        DB_RB_STATE="skipped_target_has_004"
+      fi
+    fi
+  else
+    DB_RB_STATE="not_run"
+    printf '[回滚] 本次未尝试启动新版容器，无需执行数据库 schema 补偿。\n' >&2
+  fi
+
+  if [[ "$UP_ATTEMPTED" == "1" && "$DB_RB_STATE" != "success" && "$DB_RB_STATE" != "skipped_target_has_004" ]]; then
+    # 数据库补偿失败或旧代码版本无法判定：不得恢复旧镜像、不得启动旧版容器、不得执行代码恢复（保留现场）
+    CONTAINER_RB_STATE="failure"
+    CODE_RESTORE_STATE="not_run"
+    print_rollback_summary
+    rollback_overall_state >/dev/null
+    return 1
+  fi
 
   # ---------- 1) 容器回滚 ----------
   if [[ "$CONTAINER_RB_REQUIRED" == "1" ]]; then
@@ -1005,8 +1302,8 @@ rollback_container() {
 }
 
 print_rollback_summary() {
-  printf '\n[回滚结果] 容器=%s 代码=%s 文件清理=%s 目录清理=%s\n' \
-    "$CONTAINER_RB_STATE" "$CODE_RESTORE_STATE" "$FILE_CLEAN_STATE" "$DIR_CLEAN_STATE" >&2
+  printf '\n[回滚结果] 数据库=%s 容器=%s 代码=%s 文件清理=%s 目录清理=%s\n' \
+    "$DB_RB_STATE" "$CONTAINER_RB_STATE" "$CODE_RESTORE_STATE" "$FILE_CLEAN_STATE" "$DIR_CLEAN_STATE" >&2
 }
 
 # 整体状态判定（与原型一致）
@@ -1014,7 +1311,7 @@ rollback_overall_state() {
   if [[ "$CONTAINER_RB_REQUIRED" != "1" && "$CODE_RESTORE_REQUIRED" != "1" ]]; then
     echo "not_run"; return
   fi
-  if [[ "$CONTAINER_RB_STATE" == "failure" || "$CODE_RESTORE_STATE" == "failure" \
+  if [[ "$DB_RB_STATE" == "failure" || "$CONTAINER_RB_STATE" == "failure" || "$CODE_RESTORE_STATE" == "failure" \
         || "$FILE_CLEAN_STATE" == "failure" || "$DIR_CLEAN_STATE" == "failure" ]]; then
     echo "failure"; return
   fi
@@ -1023,6 +1320,7 @@ rollback_overall_state() {
     echo "partial"; return
   fi
   # 需要但未执行 → 失败
+  if [[ "$CONTAINER_RB_REQUIRED" == "1" && "$DB_RB_STATE" != "success" && "$DB_RB_STATE" != "skipped_target_has_004" ]]; then echo "failure"; return; fi
   if [[ "$CONTAINER_RB_REQUIRED" == "1" && "$CONTAINER_RB_STATE" != "success" ]]; then echo "failure"; return; fi
   if [[ "$CODE_RESTORE_REQUIRED" == "1" && "$CODE_RESTORE_STATE" != "success" ]]; then echo "failure"; return; fi
   echo "success"
@@ -1065,7 +1363,13 @@ on_exit() {
     [[ -n "${BUILD_LOG:-}" && -f "$BUILD_LOG" ]] && printf '[构建日志] %s\n' "$BUILD_LOG" >&2
     if [[ $DEPLOY_STARTED -eq 1 ]]; then
       printf '[提示] 请查看：docker compose -f %s ps && docker logs --tail=100 fsu-backend\n' "$PROD_COMPOSE_FILE" >&2
-      printf '[提示] 不要删除或覆盖生产数据库。数据库结构迁移不可逆，回滚不会撤销。\n' >&2
+      if [[ "$DB_RB_STATE" == "failure" ]]; then
+        printf '[提示] 自动回滚数据库处理未完成（功能004 schema补偿失败或回滚目标旧代码版本无法判定）：已保留数据库与部署现场，未启动旧版容器。请按 docs/deployment/rollback.md 人工处理。\n' >&2
+      elif [[ "$DB_RB_STATE" == "skipped_target_has_004" ]]; then
+        printf '[提示] 回滚目标旧代码包含功能004：已保留功能004触发器与唯一索引，未执行 schema 补偿。\n' >&2
+      else
+        printf '[提示] 自动回滚会在启动旧版容器前执行功能004数据库schema补偿（仅删除新增告警唯一性触发器与部分唯一索引，不改告警数据）。\n' >&2
+      fi
     fi
   fi
 }
@@ -1086,6 +1390,8 @@ done
 # 能力探测（不能仅凭命令存在就认定兼容）
 python3 -c 'import tarfile, hashlib, sys; assert sys.version_info >= (3,6)' 2>/dev/null \
   || die "python3 版本或 tarfile 不可用（需要 >= 3.6）"
+python3 -c 'import sqlite3; print(sqlite3.sqlite_version)' 2>/dev/null \
+  || die "python3 标准库 sqlite3 不可用（部署前能力检查失败；回滚数据库补偿依赖 python3 sqlite3）"
 printf 'a\0' | sort -z >/dev/null 2>&1 || die "sort 不支持 -z"
 comm -z -13 <(printf 'a\0') <(printf 'b\0') >/dev/null 2>&1 || die "comm 不支持 -z"
 find "$APP_DIR" -maxdepth 0 -printf '%P\n' >/dev/null 2>&1 || die "find 不支持 -printf"
@@ -1440,7 +1746,7 @@ PY
 DEPLOY_SUCCESS=1
 log "部署完成"
 echo "本次旧生产镜像回滚标签：$ROLLBACK_TAG"
-echo "注意：自动回滚会同时恢复旧镜像/容器与部署前代码，但不会逆转数据库结构迁移。"
+echo "注意：自动回滚会在恢复旧镜像/容器与部署前代码之前，执行功能004数据库schema补偿（仅删除新增告警唯一性触发器与部分唯一索引，不删除业务数据）。"
 
 echo "容器状态："
 compose ps
