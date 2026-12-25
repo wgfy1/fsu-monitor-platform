@@ -937,26 +937,92 @@ check_single_path() {
 }
 
 # ============================================================
+# 回滚：查询 fsu-backend 容器是否存在（fail-closed）
+#   - 只根据 docker 查询命令退出码与输出判断，不匹配错误文本
+#   - 返回码：0=查询成功且容器存在；2=查询成功且明确不存在；1=无法确认
+#     （Docker daemon 不可用/权限不足/超时/输出异常等，全部 fail-closed）
+# ============================================================
+query_backend_container_presence() {
+  local out rc id count
+  rc=0
+  out="$(docker container ls -a --filter "name=^/fsu-backend$" --format '{{.ID}}' 2>/dev/null)" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    printf '[回滚-停止容器] docker 查询容器失败（退出码=%s；Docker daemon 不可用/权限不足/超时等），无法确认容器状态。\n' "$rc" >&2
+    return 1
+  fi
+  # 查询成功且输出为空 → 明确不存在；非空但只有空白 → 无法确认识别（fail-closed）
+  if [[ -z "$out" ]]; then
+    return 2
+  fi
+  id="$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d')"
+  if [[ -z "$id" ]]; then
+    printf '[回滚-停止容器] docker 查询输出非空但仅含空白，无法确认容器状态。\n' >&2
+    return 1
+  fi
+  count="$(printf '%s\n' "$id" | wc -l | tr -d ' ')"
+  if [[ "$count" -ne 1 || "$id" =~ [[:space:]] ]]; then
+    printf '[回滚-停止容器] docker 查询输出无法识别（期望单个容器 ID，行数=%s）。\n' "$count" >&2
+    return 1
+  fi
+  return 0
+}
+
+# ============================================================
 # 回滚：停止新版容器（数据库 schema 补偿前必须先停止写入方）
+#   - 容器明确不存在 / 已停止 / 成功停止并确认停止 → 返回 0
+#   - Docker 查询失败、状态无法确认、停止命令失败、停止后仍未确认停止 → 返回 1
+#   - 不得以 docker inspect 失败直接视为“容器不存在/已停止”
 # ============================================================
 stop_backend_for_rollback() {
-  local running
-  if ! docker inspect fsu-backend >/dev/null 2>&1; then
-    printf '[回滚-停止容器] fsu-backend 容器不存在（未创建或已移除），视为已停止。\n' >&2
+  local qrc=0 state="" src=0 after="" arc=0
+
+  qrc=0
+  query_backend_container_presence || qrc=$?
+  if [[ "$qrc" -eq 2 ]]; then
+    printf '[回滚-停止容器] docker 查询成功且 fsu-backend 容器不存在（未创建或已移除），视为已停止。\n' >&2
     return 0
   fi
+  if [[ "$qrc" -ne 0 ]]; then
+    printf '[回滚-停止容器失败] 无法确认 fsu-backend 容器是否存在（Docker 查询失败），不能继续数据库操作。\n' >&2
+    return 1
+  fi
+
+  # 容器存在：检查真实运行状态（inspect 退出码必须为 0，输出必须恰为 true/false）
+  src=0
+  state="$(docker inspect --format '{{.State.Running}}' fsu-backend 2>/dev/null)" || src=$?
+  if [[ $src -ne 0 ]]; then
+    printf '[回滚-停止容器失败] 查询 fsu-backend 运行状态失败（退出码=%s）。\n' "$src" >&2
+    return 1
+  fi
+  if [[ "$state" == "false" ]]; then
+    printf '[回滚-停止容器] fsu-backend 已处于停止状态（Running=false）。\n' >&2
+    return 0
+  fi
+  if [[ "$state" != "true" ]]; then
+    printf '[回滚-停止容器失败] 无法确认 fsu-backend 运行状态（输出=%s）。\n' "${state:-<empty>}" >&2
+    return 1
+  fi
+
+  # 正在运行：执行停止（compose stop 失败时回退 docker stop；都失败即失败）
   if ! compose stop backend >/dev/null 2>&1; then
     if ! docker stop fsu-backend >/dev/null 2>&1; then
-      printf '[回滚-停止容器失败] 无法停止 fsu-backend。\n' >&2
+      printf '[回滚-停止容器失败] 无法停止 fsu-backend（compose stop 与 docker stop 均失败）。\n' >&2
       return 1
     fi
   fi
-  running="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
-  if [[ "$running" == "true" ]]; then
-    printf '[回滚-停止容器失败] fsu-backend 仍在运行（Running=true）。\n' >&2
+
+  # 停止后再次确认：必须查询成功且输出恰为 false
+  arc=0
+  after="$(docker inspect --format '{{.State.Running}}' fsu-backend 2>/dev/null)" || arc=$?
+  if [[ $arc -ne 0 ]]; then
+    printf '[回滚-停止容器失败] 停止后查询 fsu-backend 运行状态失败（退出码=%s），无法确认已停止。\n' "$arc" >&2
     return 1
   fi
-  printf '[回滚-停止容器] fsu-backend 已停止（Running=%s）。\n' "${running:-unknown}" >&2
+  if [[ "$after" != "false" ]]; then
+    printf '[回滚-停止容器失败] 停止后 fsu-backend 状态未确认停止（Running=%s）。\n' "${after:-<empty>}" >&2
+    return 1
+  fi
+  printf '[回滚-停止容器] fsu-backend 已停止（Running=false）。\n' >&2
   return 0
 }
 
@@ -1119,6 +1185,8 @@ for m in members:
     if name in seen:
         finish("unknown", "旧代码备份包含重复路径: %r" % name)
     seen.add(name)
+    if not (m.isdir() or m.isfile()):
+        finish("unknown", "旧代码备份包含非普通文件成员: %r" % m.name)
     if name == "backend/src/models/database.ts":
         db_member = m
     if name.startswith("backend/src/") and name.endswith(".ts"):

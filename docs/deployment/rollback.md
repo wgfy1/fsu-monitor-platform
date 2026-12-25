@@ -17,8 +17,11 @@
 - **不得删除或修改任何 `alarms` 记录**；不删除历史重复告警；不修改其他表结构或其他索引。
 - 本流程与 `ops/deploy.sh` 自动回滚中的数据库补偿逻辑**完全一致**（同一份 SQL、同样的验证与失败停止条件）。
 - **是否执行数据库补偿取决于回滚目标旧代码是否包含功能004**（见第 4.1 节）：旧代码不含功能004 → 必须执行补偿；旧代码包含功能004 → 不得删除其需要的 004 对象；无法可靠判断 → fail-closed 停止。
+- **人工回滚须经授权负责人批准**（见第 1 节审批要求），未经批准不得执行；平台不自动实现审批流程。
 
 ## 1. 什么情况下需要人工回滚
+
+> ⚠️ **审批要求（必须先执行）**：人工回滚必须先经过授权负责人批准，**未经批准不得执行人工回滚**。执行前请记录以下信息留档：审批人、审批时间、回滚目标版本、回滚原因。本文档只规定操作步骤，平台**不提供**自动审批流程或审批接口，审批由人工在操作前完成并留档。
 
 - 新版部署失败，`ops/deploy.sh` 自动回滚也失败/中止（例如数据库补偿失败、旧代码版本无法判定，脚本输出 `[数据库补偿失败]`、`[回滚] 失败 —— 请人工处理，保留现场`），需要人工接手。
 - 新版部署成功并运行了一段时间，业务方确认需要回退到旧版本。
@@ -121,37 +124,99 @@ PY
 
 必须在**停止新版容器之后、执行第 5 节补偿之前**，根据部署前代码备份（`/data/fsu-data/deploy-backups/code.pre-deploy-<本次STAMP>.tar.gz`，`STAMP` 从部署日志/输出确认，不要猜测）判断旧代码是否包含功能004迁移实现。`ops/deploy.sh` 自动回滚使用同一判断（`detect_rollback_target_feature004()`，**fail-closed**）。
 
-只读检查：
+只读检查（与自动检测 `detect_rollback_target_feature004()` 使用相同的安全校验；**任何无法确认的情况输出 `unknown: 原因` 并以非零退出码退出**）：
 
 ```bash
 python3 - /data/fsu-data/deploy-backups/code.pre-deploy-<本次STAMP>.tar.gz <<'PY'
 import re, sys, tarfile, os
+
 backup = sys.argv[1]
 MARKERS = ("ensureAlarmUnresolvedUniqueness", "trg_alarms_unresolved_unique_ins",
            "trg_alarms_unresolved_unique_upd", "ux_alarms_unresolved_key")
+
+def unknown(msg):
+    print("unknown: " + msg)
+    raise SystemExit(2)
+
+def has_feature(text):
+    return any(k in text for k in MARKERS)
+
 if not os.path.isfile(backup) or os.path.islink(backup):
-    raise SystemExit("unknown: 旧代码备份不存在/不是普通文件")
-tf = tarfile.open(backup, "r:gz")
-db = None; ts = []
-for m in tf.getmembers():
+    unknown("旧代码备份不存在或不是普通文件: %s" % backup)
+
+try:
+    tf = tarfile.open(backup, "r:gz")
+except Exception as e:
+    unknown("无法打开旧代码备份归档: %s" % e)
+
+try:
+    members = tf.getmembers()
+except Exception as e:
+    unknown("无法读取旧代码备份成员列表: %s" % e)
+
+db = None
+ts = []
+seen = set()
+for m in members:
     name = m.name
-    while name.startswith("./"): name = name[2:]
-    if name == "backend/src/models/database.ts": db = m
-    if name.startswith("backend/src/") and name.endswith(".ts"): ts.append((name, m))
-if db is None or not db.isfile():
-    raise SystemExit("unknown: 旧代码备份缺少 backend/src/models/database.ts")
-text = tf.extractfile(db).read().decode("utf-8")
-if not (re.search(r"\bclass\s+Database\b", text) and re.search(r"\binitTablesAsync\s*\(", text)
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        continue
+    parts = name.split("/")
+    if name.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        unknown("旧代码备份包含非法路径: %r" % m.name)
+    if name in seen:
+        unknown("旧代码备份包含重复路径: %r" % name)
+    seen.add(name)
+    if not (m.isdir() or m.isfile()):
+        unknown("旧代码备份包含非普通文件成员: %r" % m.name)
+    if name == "backend/src/models/database.ts":
+        db = m
+    if name.startswith("backend/src/") and name.endswith(".ts"):
+        ts.append((name, m))
+
+if db is None:
+    unknown("旧代码备份中未找到 backend/src/models/database.ts")
+if not db.isfile() or db.issym() or db.islnk():
+    unknown("backend/src/models/database.ts 不是普通文件")
+if not ts:
+    unknown("旧代码备份中没有 backend/src 下的 TypeScript 源文件")
+
+try:
+    f = tf.extractfile(db)
+    if f is None:
+        raise IOError("extractfile returned None")
+    text = f.read(20 * 1024 * 1024).decode("utf-8")
+except Exception as e:
+    unknown("无法读取/解码 backend/src/models/database.ts: %s" % e)
+
+if not (re.search(r"\bclass\s+Database\b", text)
+        and re.search(r"\binitTablesAsync\s*\(", text)
         and re.search(r"\bcreateIndexesAsync\s*\(", text)):
-    raise SystemExit("unknown: database.ts 结构与已知模块不符")
-if any(k in text for k in MARKERS):
-    print("has: 旧代码包含功能004"); raise SystemExit(0)
+    unknown("database.ts 结构与已知模块不符（无法可靠判定版本）")
+
+if has_feature(text):
+    print("has: 旧代码 backend/src/models/database.ts 包含功能004迁移实现或对象名称")
+    raise SystemExit(0)
+
 for name, m in ts:
-    if name == "backend/src/models/database.ts": continue
-    t = tf.extractfile(m).read().decode("utf-8")
-    if any(k in t for k in MARKERS):
-        print("has: 旧代码源文件 %s 包含功能004" % name); raise SystemExit(0)
-print("no: 旧代码不含功能004")
+    if name == "backend/src/models/database.ts":
+        continue
+    if not m.isfile() or m.issym() or m.islnk():
+        unknown("旧代码备份成员 %s 不是普通文件" % name)
+    try:
+        f = tf.extractfile(m)
+        if f is None:
+            raise IOError("extractfile returned None")
+        t = f.read(20 * 1024 * 1024).decode("utf-8")
+    except Exception as e:
+        unknown("无法读取/解码旧代码源文件 %s: %s" % (name, e))
+    if has_feature(t):
+        print("has: 旧代码源文件 %s 包含功能004迁移实现或对象名称" % name)
+        raise SystemExit(0)
+
+print("no: 旧代码 backend/src 源文件不含功能004迁移实现或对象名称")
 PY
 ```
 
@@ -161,7 +226,7 @@ PY
 |---|---|---|
 | `no: 旧代码不含功能004` | 旧版本 `477fb31` 等（无功能004迁移） | **必须执行第 5 节数据库补偿** |
 | `has: 旧代码包含功能004` | 回滚目标是已含功能004的版本 | **不得执行第 5 节补偿**（保留两个触发器与唯一索引，旧版仍需要）；跳过第 5 节，直接进入第 6 节只读核验后执行第 7、8 节 |
-| `unknown: ...` 或脚本报错（备份缺失/损坏/路径异常/结构不符） | 无法可靠判断旧代码版本 | **fail-closed：立即停止**，不执行补偿、不恢复镜像/代码、不启动旧版，按第 9 节保留现场并上报 |
+| `unknown: ...`（脚本以非零退出码退出，如备份缺失/损坏/非法路径/重复路径/非普通文件成员/结构不符/读取或解码异常）或脚本异常 | 无法可靠判断旧代码版本 | **fail-closed：立即停止**，不执行补偿、不恢复镜像/代码、不启动旧版，按第 9 节保留现场并上报 |
 
 > 不得用 `grep` 对当前运行目录（新版代码）判断旧版本；必须以部署前代码备份为准。自动回滚失败时脚本已按同一规则输出 `[回滚-目标版本检测]` 日志，可直接查看。
 
