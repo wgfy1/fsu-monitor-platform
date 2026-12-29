@@ -51,8 +51,6 @@ KEY_HASHES=""
 
 CONFIG_JSON=""
 BUILD_LOG=""
-MOUNTS_JSON=""
-ENV_JSON=""
 
 # 部署状态
 DEPLOY_STARTED=0
@@ -119,6 +117,10 @@ is_protected_rel() {
 verify_running_backend() {
   local context_label="$1"
   local running
+  local mounts_json="" env_json=""
+  local ok=0
+  # 标记本次调用正在进行；若被信号/异常退出中断，EXIT trap 可经动态作用域读取局部临时路径并清理
+  local __fsu_verify_backend_tmp_active=1
 
   running="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
   if [[ "$running" != "true" ]]; then
@@ -126,16 +128,22 @@ verify_running_backend() {
     return 1
   fi
 
-  if ! docker inspect fsu-backend --format '{{json .Mounts}}' > "$MOUNTS_JSON" 2>/dev/null; then
-    printf '[校验失败-%s] 无法读取容器挂载信息\n' "$context_label" >&2
+  # 每次调用独立创建临时文件，不依赖调用方预置的全局变量
+  if ! mounts_json="$(mktemp /tmp/fsu-mounts.XXXXXX.json)"; then
+    printf '[校验失败-%s] 无法创建临时挂载信息文件\n' "$context_label" >&2
     return 1
   fi
-  if ! docker inspect fsu-backend --format '{{json .Config.Env}}' > "$ENV_JSON" 2>/dev/null; then
-    printf '[校验失败-%s] 无法读取容器环境变量\n' "$context_label" >&2
+  if ! env_json="$(mktemp /tmp/fsu-env.XXXXXX.json)"; then
+    rm -f -- "$mounts_json" 2>/dev/null || true
+    printf '[校验失败-%s] 无法创建临时环境变量文件\n' "$context_label" >&2
     return 1
   fi
 
-  if ! python3 - "$MOUNTS_JSON" "$ENV_JSON" "$PROD_DATA_DIR" <<'PY_VERIFY_CONTAINER'
+  if ! docker inspect fsu-backend --format '{{json .Mounts}}' > "$mounts_json" 2>/dev/null; then
+    printf '[校验失败-%s] 无法读取容器挂载信息\n' "$context_label" >&2
+  elif ! docker inspect fsu-backend --format '{{json .Config.Env}}' > "$env_json" 2>/dev/null; then
+    printf '[校验失败-%s] 无法读取容器环境变量\n' "$context_label" >&2
+  elif ! python3 - "$mounts_json" "$env_json" "$PROD_DATA_DIR" <<'PY_VERIFY_CONTAINER'
 import json, sys
 
 mounts_path, env_path, prod_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -190,11 +198,18 @@ print("[容器校验] 通过：/app/data 唯一挂载 -> %s；环境变量符合
 PY_VERIFY_CONTAINER
   then
     printf '[校验失败-%s] 容器实际挂载或环境变量不符合生产要求\n' "$context_label" >&2
-    return 1
+  elif ! docker exec fsu-backend sh -lc 'test -s /app/data/fsu.db' >/dev/null 2>&1; then
+    printf '[校验失败-%s] 容器内 /app/data/fsu.db 不存在或为空\n' "$context_label" >&2
+  else
+    ok=1
   fi
 
-  if ! docker exec fsu-backend sh -lc 'test -s /app/data/fsu.db' >/dev/null 2>&1; then
-    printf '[校验失败-%s] 容器内 /app/data/fsu.db 不存在或为空\n' "$context_label" >&2
+  # 本次调用创建的临时文件必须清理；清理失败不得判为验证成功
+  if ! rm -f -- "$mounts_json" "$env_json" 2>/dev/null; then
+    printf '[校验失败-%s] 无法清理临时校验文件\n' "$context_label" >&2
+    ok=0
+  fi
+  if [[ "$ok" != "1" ]]; then
     return 1
   fi
   return 0
@@ -458,7 +473,7 @@ PY_VALIDATE_ARCHIVE
 
 # ============================================================
 # 逐级路径安全检查（lstat 语义，不跟随符号链接）
-# 参数：清单文件（NUL：类型\0路径\0...）
+# 参数：清单文件（NUL：类型<TAB>路径<NUL>...）
 # 返回 0 = 全部安全；1 = 发现不安全并打印
 # ============================================================
 check_target_paths() {
@@ -1407,8 +1422,26 @@ on_exit() {
     fi
   fi
 
+  # verify_running_backend() 被信号/异常退出中断时，函数末尾的清理可能不会执行；
+  # 此时该函数局部变量仍处于动态作用域，仅清理本次调用生成的规范命名临时文件，
+  # 不扫描/不删除其他进程创建的 /tmp/fsu-* 文件；清理失败仅告警，不覆盖退出码。
+  if [[ "${__fsu_verify_backend_tmp_active:-0}" == "1" ]]; then
+    local verify_tmp_mounts="${mounts_json:-}"
+    local verify_tmp_env="${env_json:-}"
+    if [[ "$verify_tmp_mounts" =~ ^/tmp/fsu-mounts\.[A-Za-z0-9]{6}\.json$ ]]; then
+      if ! rm -f -- "$verify_tmp_mounts" 2>/dev/null; then
+        printf '[清理警告] 无法移除临时挂载信息文件：%s\n' "$verify_tmp_mounts" >&2
+      fi
+    fi
+    if [[ "$verify_tmp_env" =~ ^/tmp/fsu-env\.[A-Za-z0-9]{6}\.json$ ]]; then
+      if ! rm -f -- "$verify_tmp_env" 2>/dev/null; then
+        printf '[清理警告] 无法移除临时环境变量文件：%s\n' "$verify_tmp_env" >&2
+      fi
+    fi
+  fi
+
   # 临时文件清理（不得覆盖退出码）
-  rm -f "${CONFIG_JSON:-}" "${MOUNTS_JSON:-}" "${ENV_JSON:-}" 2>/dev/null || true
+  rm -f "${CONFIG_JSON:-}" 2>/dev/null || true
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" && "$WORK_DIR" == /tmp/fsu-deploy-work.* ]]; then
     # 只删除本脚本创建的已知文件，避免不受限 rm -rf
     find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true
@@ -1442,6 +1475,8 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # ============================================================
 # 参数与运行环境
@@ -1635,7 +1670,7 @@ CODE_BACKUP_READY=1
 log "生成代码备份清单（类型/大小/SHA256）"
 generate_backup_manifest "$CODE_BACKUP" "$BACKUP_MANIFEST" || die "备份清单生成失败。"
 
-# 恢复前检查用的路径清单（从备份清单提取）
+# 恢复前检查用的路径清单（从备份清单提取；协议与 check_target_paths 一致：kind<TAB>path<NUL>）
 python3 - "$BACKUP_MANIFEST" "$BACKUP_MANIFEST_RESTORE" <<'PY_PREP_RESTORE'
 import sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -1645,7 +1680,7 @@ with open(src, encoding="utf-8") as f, open(dst, "wb") as out:
         if not line:
             continue
         kind, size, h, rel = line.split("\t", 3)
-        out.write(kind.encode() + b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+        out.write(kind.encode() + b"\t" + rel.encode("utf-8", "surrogateescape") + b"\0")
 print("RESTORE-MANIFEST-OK")
 PY_PREP_RESTORE
 
@@ -1788,10 +1823,7 @@ done
 [[ "$HEALTHY" == "1" ]] || die "等待容器健康检查超时，准备自动回滚。"
 
 log "严格校验容器实际挂载、环境变量与数据库文件"
-MOUNTS_JSON="$(mktemp /tmp/fsu-mounts.XXXXXX.json)"
-ENV_JSON="$(mktemp /tmp/fsu-env.XXXXXX.json)"
 verify_running_backend "部署后" || die "容器实际挂载/环境变量校验未通过，准备自动回滚。"
-rm -f "$MOUNTS_JSON" "$ENV_JSON"; MOUNTS_JSON=""; ENV_JSON=""
 
 log "再次检查生产数据库完整性和关键数据"
 python3 - "$PROD_DB" <<'PY'
