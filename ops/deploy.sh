@@ -119,6 +119,8 @@ verify_running_backend() {
   local running
   local mounts_json="" env_json=""
   local ok=0
+  # 标记本次调用正在进行；若被信号/异常退出中断，EXIT trap 可经动态作用域读取局部临时路径并清理
+  local __fsu_verify_backend_tmp_active=1
 
   running="$(docker inspect fsu-backend --format '{{.State.Running}}' 2>/dev/null || true)"
   if [[ "$running" != "true" ]]; then
@@ -1420,6 +1422,24 @@ on_exit() {
     fi
   fi
 
+  # verify_running_backend() 被信号/异常退出中断时，函数末尾的清理可能不会执行；
+  # 此时该函数局部变量仍处于动态作用域，仅清理本次调用生成的规范命名临时文件，
+  # 不扫描/不删除其他进程创建的 /tmp/fsu-* 文件；清理失败仅告警，不覆盖退出码。
+  if [[ "${__fsu_verify_backend_tmp_active:-0}" == "1" ]]; then
+    local verify_tmp_mounts="${mounts_json:-}"
+    local verify_tmp_env="${env_json:-}"
+    if [[ "$verify_tmp_mounts" =~ ^/tmp/fsu-mounts\.[A-Za-z0-9]{6}\.json$ ]]; then
+      if ! rm -f -- "$verify_tmp_mounts" 2>/dev/null; then
+        printf '[清理警告] 无法移除临时挂载信息文件：%s\n' "$verify_tmp_mounts" >&2
+      fi
+    fi
+    if [[ "$verify_tmp_env" =~ ^/tmp/fsu-env\.[A-Za-z0-9]{6}\.json$ ]]; then
+      if ! rm -f -- "$verify_tmp_env" 2>/dev/null; then
+        printf '[清理警告] 无法移除临时环境变量文件：%s\n' "$verify_tmp_env" >&2
+      fi
+    fi
+  fi
+
   # 临时文件清理（不得覆盖退出码）
   rm -f "${CONFIG_JSON:-}" 2>/dev/null || true
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" && "$WORK_DIR" == /tmp/fsu-deploy-work.* ]]; then
@@ -1455,6 +1475,8 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # ============================================================
 # 参数与运行环境
